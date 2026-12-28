@@ -77,18 +77,18 @@ public class StitchConfig {
                     .putFloat("exposureGain", exposureGain)
                     .putFloat("cropMargin", cropMargin)
                     .apply();
-            syncReverseFlagFile(autoOpenOnReverse);
+            syncReverseFlagFile(autoOpenOnReverse, reverseExitFrontSec);
         } catch (Exception ignored) {}
     }
 
-    /** Writes a tiny shared flag file so RegisCar Launcher (always running as Home) knows whether to launch RegisCar 360 on Reverse! */
-    public static void syncReverseFlagFile(boolean enabled) {
+    /** Writes a tiny shared flag file ("1:0" or "1:5") so RegisCar Launcher knows auto-reverse + front delay! */
+    public static void syncReverseFlagFile(boolean enabled, int frontDelaySec) {
         try {
             java.io.File dir = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "RegisCar");
             if (!dir.exists()) dir.mkdirs();
             java.io.File f = new java.io.File(dir, "reverse_360.flag");
             java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
-            fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            fos.write(((enabled ? "1" : "0") + ":" + Math.max(0, frontDelaySec)).getBytes("UTF-8"));
             fos.close();
         } catch (Exception ignored) {}
     }

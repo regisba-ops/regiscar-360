@@ -110,10 +110,22 @@ public class MainActivity extends Activity {
             updateReverseBannerUi(null);
             if (openedByReverse) {
                 openedByReverse = false;
-                moveTaskToBack(true);
+                // Dismiss OEM 360 if it is sitting underneath in the backstack, then go straight to REGISCAR Launcher!
+                try { sendBroadcast(new Intent(ReverseGearReceiver.ACTION_NWD_360_OUT)); } catch (Exception ignored) {}
+                returnStraightToLauncher();
+                finish();
             }
         }
     };
+
+    private void returnStraightToLauncher() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(home);
+        } catch (Exception ignored) {}
+    }
     private final Runnable avmAutoTimeoutTask = new Runnable() {
         @Override public void run() {
             if (activeTab == TAB_360 && stitchConfig != null
@@ -187,7 +199,7 @@ public class MainActivity extends Activity {
 
         updateManager = new UpdateManager(this);
         stitchConfig = StitchConfig.load(this);
-        StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse);
+        StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse, stitchConfig.reverseExitFrontSec);
         plateText = PlateGenerator.readSavedRegisCarPlate();
         activeCarProfile = CarProfileSync.loadActiveCarProfile();
         transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
