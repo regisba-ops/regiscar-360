@@ -81,9 +81,13 @@ public class MainActivity extends Activity {
     // 360 3D Simulator state (synced with Garage)
     private CarProfileSync.Car3DProfile activeCarProfile;
     private Car3DGlView car3dView;
+    private TextureView bgFeed360Texture;
+    private MediaPlayer bgDvrPlayer;
+    private int bgMode360 = 0; // 0=Estúdio, 1=Câmera Real (Camera2), 2=Vídeo DVR
     private int active360ViewMode = Car3DGlView.VIEW_3D_FRONT;
     private boolean doorsOpen360 = false;
     private boolean transparentChassis360 = false;
+    private boolean hazardLights360 = false;
     private LinearLayout dock360Bar;
     private TextView tv360CarHud;
 
@@ -189,6 +193,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         ui.removeCallbacks(seekTicker);
+        stopBg360Feed();
         if (car3dView != null) { try { car3dView.onPause(); } catch (Exception ignored) {} }
         if (liveCam != null) liveCam.closeCamera();
         try {
@@ -199,6 +204,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(seekTicker);
+        stopBg360Feed();
         releaseMediaPlayer();
         if (liveCam != null) liveCam.closeCamera();
         if (transferServer != null) transferServer.stop();
@@ -330,6 +336,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderActiveTab() {
+        stopBg360Feed();
         releaseMediaPlayer();
         if (car3dView != null) {
             try { car3dView.onPause(); } catch (Exception ignored) {}
@@ -354,7 +361,7 @@ public class MainActivity extends Activity {
         root.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Main Dual-Viewport OpenGL ES 3D Stage
+        // Main Dual-Viewport OpenGL ES 3D Stage (with optional live Camera2 / DVR Video feed behind right panel!)
         FrameLayout stage = new FrameLayout(this);
         stage.setBackground(makeRounded(Color.BLACK, STROKE, 14, 1));
         stage.setPadding(dp(2), dp(2), dp(2), dp(2));
@@ -362,13 +369,34 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         stage.setLayoutParams(stLp);
 
-        car3dView = new Car3DGlView(this, false);
+        bgFeed360Texture = new TextureView(this);
+        FrameLayout.LayoutParams bgLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        bgLp.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.34f) - dp(16);
+        bgFeed360Texture.setLayoutParams(bgLp);
+        bgFeed360Texture.setVisibility(bgMode360 == 0 ? View.GONE : View.VISIBLE);
+        bgFeed360Texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                startBg360FeedIfNeeded();
+            }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) {
+                stopBg360Feed();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+        });
+        stage.addView(bgFeed360Texture);
+
+        car3dView = new Car3DGlView(this, true);
         car3dView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         car3dView.setCarProfile(activeCarProfile);
         car3dView.setViewMode(active360ViewMode);
         car3dView.setDoorsOpen(doorsOpen360);
         car3dView.setTransparentChassis(transparentChassis360);
+        car3dView.setHazardLights(hazardLights360);
+        car3dView.setCameraOverlayMode(bgMode360 != 0);
         car3dView.setInteractionListener(new Car3DGlView.ViewInteractionListener() {
             @Override public void onViewModeChanged(int newMode) {
                 active360ViewMode = newMode;
@@ -537,7 +565,7 @@ public class MainActivity extends Activity {
         Button bDoors = makeBtn(doorsOpen360 ? "Portas ON" : "Portas",
                 doorsOpen360 ? AMBER : BTN, doorsOpen360 ? BG : AMBER);
         bDoors.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bDoors.setLayoutParams(lpWeight(1f, 5));
+        bDoors.setLayoutParams(lpWeight(0.95f, 5));
         bDoors.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 doorsOpen360 = !doorsOpen360;
@@ -547,14 +575,96 @@ public class MainActivity extends Activity {
         });
         dock360Bar.addView(bDoors);
 
+        // Toggle Hazard Blinkers (Pisca-Alerta)
+        Button bHaz = makeBtn(hazardLights360 ? "⚠ Alerta" : "Alerta",
+                hazardLights360 ? RED : BTN, hazardLights360 ? TXT1 : RED);
+        bHaz.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bHaz.setLayoutParams(lpWeight(0.95f, 5));
+        bHaz.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                hazardLights360 = !hazardLights360;
+                if (car3dView != null) car3dView.setHazardLights(hazardLights360);
+                rebuild360BottomDock();
+            }
+        });
+        dock360Bar.addView(bHaz);
+
+        // Cycle 3D Background Feed: Estúdio | Câmera Real | Vídeo DVR
+        String bgLabel = (bgMode360 == 0) ? "Estúdio" : (bgMode360 == 1 ? "Câm. Real" : "Fundo DVR");
+        Button bBg = makeBtn(bgLabel, bgMode360 == 0 ? BTN : Color.parseColor("#0F2D24"), bgMode360 == 0 ? TXT1 : GREEN);
+        bBg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bBg.setLayoutParams(lpWeight(1.05f, 5));
+        bBg.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { cycleBg360Mode(); }
+        });
+        dock360Bar.addView(bBg);
+
         // Switch Garage Car Model right inside 360 view
-        Button bCar = makeBtn("Trocar Carro", Color.parseColor("#1D2E42"), ACCENT);
+        Button bCar = makeBtn("Carro", Color.parseColor("#1D2E42"), ACCENT);
         bCar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bCar.setLayoutParams(lpWeight(1.15f, 5));
+        bCar.setLayoutParams(lpWeight(0.95f, 5));
         bCar.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { open360CarPickerDialog(); }
         });
         dock360Bar.addView(bCar);
+    }
+
+    private void cycleBg360Mode() {
+        stopBg360Feed();
+        bgMode360 = (bgMode360 + 1) % 3;
+        if (bgMode360 == 2 && scanResult.videos.isEmpty()) {
+            bgMode360 = 0; // Skip DVR background if no USB DVR video found
+            Toast.makeText(this, "Fundo: Estúdio 3D (nenhum vídeo DVR no USB)", Toast.LENGTH_SHORT).show();
+        }
+        if (bgFeed360Texture != null) {
+            bgFeed360Texture.setVisibility(bgMode360 == 0 ? View.GONE : View.VISIBLE);
+        }
+        if (car3dView != null) {
+            car3dView.setCameraOverlayMode(bgMode360 != 0);
+        }
+        if (bgMode360 != 0) {
+            startBg360FeedIfNeeded();
+        }
+        rebuild360BottomDock();
+    }
+
+    private void startBg360FeedIfNeeded() {
+        if (bgFeed360Texture == null || !bgFeed360Texture.isAvailable()) return;
+        stopBg360Feed();
+        if (bgMode360 == 1) {
+            List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
+            if (cams.isEmpty()) {
+                Toast.makeText(this, "Nenhuma câmera Camera2 disponível para fundo ao vivo", Toast.LENGTH_SHORT).show();
+            } else {
+                liveCam.openCamera(cams.get(0), bgFeed360Texture);
+                Toast.makeText(this, "Fundo: Câmera Real ao Vivo + Carro 3D sobreposto!", Toast.LENGTH_SHORT).show();
+            }
+        } else if (bgMode360 == 2 && !scanResult.videos.isEmpty()) {
+            try {
+                DvrScanner.MediaEntry latest = scanResult.videos.get(0);
+                bgDvrPlayer = new MediaPlayer();
+                bgDvrPlayer.setDataSource(latest.file.getAbsolutePath());
+                bgDvrPlayer.setSurface(new Surface(bgFeed360Texture.getSurfaceTexture()));
+                bgDvrPlayer.setLooping(true);
+                bgDvrPlayer.setVolume(0f, 0f);
+                bgDvrPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                    @Override public void onPrepared(MediaPlayer mp) { mp.start(); }
+                });
+                bgDvrPlayer.prepareAsync();
+                Toast.makeText(this, "Fundo: Vídeo DVR " + latest.dateFolder + " " + latest.timeLabel, Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Erro no fundo DVR: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void stopBg360Feed() {
+        if (liveCam != null) liveCam.closeCamera();
+        if (bgDvrPlayer != null) {
+            try { bgDvrPlayer.stop(); } catch (Exception ignored) {}
+            try { bgDvrPlayer.release(); } catch (Exception ignored) {}
+            bgDvrPlayer = null;
+        }
     }
 
     private void open360CarPickerDialog() {

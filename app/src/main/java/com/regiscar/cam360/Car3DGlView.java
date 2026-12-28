@@ -100,6 +100,12 @@ public class Car3DGlView extends GLSurfaceView {
         });
     }
 
+    public void setHazardLights(final boolean on) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.hazardLights = on; }
+        });
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int w = getWidth();
@@ -215,6 +221,8 @@ public class Car3DGlView extends GLSurfaceView {
         private float curDoorOpen = 0f;
         private volatile float targetSteerDeg = 0f;
         private float curSteerDeg = 0f;
+        private volatile boolean hazardLights = false;
+        private float wheelSpinDeg = 0f;
 
         // Camera interpolation state
         private int viewMode = VIEW_3D_FRONT;
@@ -320,6 +328,7 @@ public class Car3DGlView extends GLSurfaceView {
             pulseTime += 0.035f;
             if (autoOrbit) {
                 targetYaw += 0.55f;
+                wheelSpinDeg = (wheelSpinDeg + 2.2f) % 360f;
             }
             // Smooth camera & animation interpolation
             curYaw = lerpAngle(curYaw, targetYaw, 0.12f);
@@ -609,12 +618,44 @@ public class Car3DGlView extends GLSurfaceView {
             drawPart(unitBox, 0f, rideH + 0.21f, frontZ - 0.025f, 0.44f, 0.035f, 0.02f, 0f, 0f, 0f,
                     0.02f, 0.22f, 0.66f, bodyAlpha, 0.2f, true);
 
-            // 10. Rear Glowing Red LED Taillights + Rear Plate
+            // 10. Rear Glowing Red LED Taillights + Reverse White Lights + High-Mount Brake Light + Turn Signals
             float rearZ = halfL + 0.01f;
+            boolean blinkOn = (((int) (pulseTime * 3.8f)) % 2) == 0;
+            boolean leftBlink = blinkOn && (hazardLights || viewMode == VIEW_LEFT || curSteerDeg < -6f);
+            boolean rightBlink = blinkOn && (hazardLights || viewMode == VIEW_RIGHT || curSteerDeg > 6f);
+            boolean reverseOn = (viewMode == VIEW_REAR || viewMode == VIEW_3D_REAR);
+
             drawPart(unitBox, -halfW * 0.66f, bodyCenterY + 0.12f, rearZ + 0.01f, carW * 0.28f, 0.13f, 0.06f, 0f, 0f, 0f,
                     0.96f, 0.10f, 0.12f, 1f, 0f, true);
             drawPart(unitBox, halfW * 0.66f, bodyCenterY + 0.12f, rearZ + 0.01f, carW * 0.28f, 0.13f, 0.06f, 0f, 0f, 0f,
                     0.96f, 0.10f, 0.12f, 1f, 0f, true);
+            // High-mount 3rd brake light on rear spoiler/window
+            drawPart(unitBox, 0f, bodyTopY + cabH - 0.08f, cabZ + cabLen * 0.34f, carW * 0.26f, 0.035f, 0.04f, 0f, 0f, 0f,
+                    1.0f, 0.12f, 0.14f, 0.95f, 0f, true);
+            // Reverse white lights when viewing rear camera!
+            if (reverseOn) {
+                drawPart(unitBox, -halfW * 0.44f, bodyCenterY + 0.05f, rearZ + 0.015f, 0.16f, 0.06f, 0.04f, 0f, 0f, 0f,
+                        1.0f, 0.99f, 0.96f, 1f, 0f, true);
+                drawPart(unitBox, halfW * 0.44f, bodyCenterY + 0.05f, rearZ + 0.015f, 0.16f, 0.06f, 0.04f, 0f, 0f, 0f,
+                        1.0f, 0.99f, 0.96f, 1f, 0f, true);
+            }
+            // Blinking amber turn signals (front corners, rear corners & side mirror repeaters!)
+            if (leftBlink) {
+                drawPart(unitBox, -halfW * 0.84f, bodyCenterY + 0.11f, frontZ - 0.02f, 0.16f, 0.10f, 0.06f, 0f, 0f, 0f,
+                        1.0f, 0.62f, 0.02f, 1f, 0f, true);
+                drawPart(unitBox, -halfW * 0.84f, bodyCenterY + 0.12f, rearZ + 0.02f, 0.16f, 0.10f, 0.06f, 0f, 0f, 0f,
+                        1.0f, 0.62f, 0.02f, 1f, 0f, true);
+                drawPart(unitBox, -(halfW + 0.12f), bodyTopY + 0.08f, cabZ - cabLen * 0.36f - 0.04f, 0.14f, 0.045f, 0.06f, 0f, 12f, 0f,
+                        1.0f, 0.68f, 0.04f, 1f, 0f, true);
+            }
+            if (rightBlink) {
+                drawPart(unitBox, halfW * 0.84f, bodyCenterY + 0.11f, frontZ - 0.02f, 0.16f, 0.10f, 0.06f, 0f, 0f, 0f,
+                        1.0f, 0.62f, 0.02f, 1f, 0f, true);
+                drawPart(unitBox, halfW * 0.84f, bodyCenterY + 0.12f, rearZ + 0.02f, 0.16f, 0.10f, 0.06f, 0f, 0f, 0f,
+                        1.0f, 0.62f, 0.02f, 1f, 0f, true);
+                drawPart(unitBox, (halfW + 0.12f), bodyTopY + 0.08f, cabZ - cabLen * 0.36f - 0.04f, 0.14f, 0.045f, 0.06f, 0f, -12f, 0f,
+                        1.0f, 0.68f, 0.04f, 1f, 0f, true);
+            }
             // Connected LED center strip on modern SUVs & Coupés
             if (bodyType == CarProfileSync.BODY_SUV || bodyType == CarProfileSync.BODY_COUPE) {
                 drawPart(unitBox, 0f, bodyCenterY + 0.12f, rearZ + 0.008f, carW * 0.50f, 0.045f, 0.04f, 0f, 0f, 0f,
@@ -651,6 +692,11 @@ public class Car3DGlView extends GLSurfaceView {
             // Metallic silver alloy rim
             drawPart(wheelCyl, x, y, z, 0.24f, radius * 0.62f, radius * 0.62f, 0f, steerDeg, 0f,
                     0.78f, 0.82f, 0.86f, 1f, 1.1f, false);
+            // Sport cross spokes rotating smoothly
+            drawPart(unitBox, x, y, z, 0.255f, radius * 1.15f, radius * 0.16f, wheelSpinDeg, steerDeg, 0f,
+                    0.22f, 0.25f, 0.30f, 1f, 0.9f, false);
+            drawPart(unitBox, x, y, z, 0.255f, radius * 0.16f, radius * 1.15f, wheelSpinDeg, steerDeg, 0f,
+                    0.22f, 0.25f, 0.30f, 1f, 0.9f, false);
         }
 
         private void drawPart(Mesh mesh, float tx, float ty, float tz,
