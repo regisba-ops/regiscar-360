@@ -407,6 +407,8 @@ public class Car3DGlView extends GLSurfaceView {
             stitchBowl.updateYuvFrame(nv21, w, h);
         }
 
+        private String curPaintColorId = RealisticCarRecolorer.COLOR_ORIGINAL;
+
         void setCarProfile(CarProfileSync.Car3DProfile p) {
             this.bodyType = p.bodyType;
             this.paintR = Color.red(p.paintColor) / 255f;
@@ -415,6 +417,13 @@ public class Car3DGlView extends GLSurfaceView {
             String id = p.id != null ? p.id.toLowerCase(java.util.Locale.US) : "";
             String nm = p.name != null ? p.name.toLowerCase(java.util.Locale.US) : "";
             this.hasRealisticForCurrentCar = id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007");
+            String nextColor = (p.paintColorId == null || p.paintColorId.isEmpty())
+                    ? RealisticCarRecolorer.COLOR_ORIGINAL : p.paintColorId;
+            boolean colorChanged = !nextColor.equalsIgnoreCase(this.curPaintColorId);
+            this.curPaintColorId = nextColor;
+            if (colorChanged && fitTexturesLoaded) {
+                uploadAllRealisticTextures();
+            }
         }
 
         private boolean shouldUseRealisticCar() {
@@ -663,14 +672,18 @@ public class Car3DGlView extends GLSurfaceView {
             GLES20.glGenTextures(1, pt, 0);
             plateTexId = pt[0];
 
-            // Upload static non-plate angles once (Top, Left, Right)
+            uploadAllRealisticTextures();
+            fitTexturesLoaded = true;
+        }
+
+        private void uploadAllRealisticTextures() {
+            // Upload non-plate angles (Top, Left, Right) with current Garage paint color
             uploadResourceTex(TEX_TOP, R.drawable.fit2007_top, null, null, false);
             uploadResourceTex(TEX_LEFT, R.drawable.fit2007_left, null, null, false);
             uploadResourceTex(TEX_RIGHT, R.drawable.fit2007_right, null, null, false);
 
             // Upload plate texture + all 6 front/rear/3D angles stamped with user's REAL license plate!
             uploadStampedPlateTextures();
-            fitTexturesLoaded = true;
         }
 
         private void uploadStampedPlateTextures() {
@@ -738,6 +751,9 @@ public class Car3DGlView extends GLSurfaceView {
                     canvas.drawBitmap(raw, 0f, 0f, p);
                 }
                 raw.recycle();
+
+                // Apply synced Garage paint color BEFORE stamping the real license plate so plate stays 100% crisp!
+                RealisticCarRecolorer.recolorSpriteInPlace(work, curPaintColorId);
 
                 if (plateBmp != null && normPoly8 != null && normPoly8.length == 8) {
                     float[] srcPts = new float[]{

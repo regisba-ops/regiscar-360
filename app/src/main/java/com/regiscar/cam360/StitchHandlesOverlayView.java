@@ -59,6 +59,7 @@ public class StitchHandlesOverlayView extends View {
     private final Path tmpPath = new Path();
     private final RectF tmpRect = new RectF();
     private Bitmap fitTopBmp;
+    private String currentPaintColorId = RealisticCarRecolorer.COLOR_ORIGINAL;
     private boolean showRealisticTopCar = true;
 
     public StitchHandlesOverlayView(Context context) {
@@ -88,8 +89,35 @@ public class StitchHandlesOverlayView extends View {
         carStrokePaint.setStyle(Paint.Style.STROKE);
         carStrokePaint.setStrokeWidth(2.0f * d);
         carStrokePaint.setColor(Color.parseColor("#CCFFFFFF"));
+        reloadTopCarBitmap(RealisticCarRecolorer.COLOR_ORIGINAL);
+    }
+
+    public void setPaintColorId(String colorId) {
+        String next = (colorId == null || colorId.isEmpty()) ? RealisticCarRecolorer.COLOR_ORIGINAL : colorId;
+        if (next.equalsIgnoreCase(currentPaintColorId) && fitTopBmp != null && !fitTopBmp.isRecycled()) {
+            return;
+        }
+        reloadTopCarBitmap(next);
+        invalidate();
+    }
+
+    private void reloadTopCarBitmap(String colorId) {
+        currentPaintColorId = colorId;
         try {
-            fitTopBmp = BitmapFactory.decodeResource(context.getResources(), R.drawable.fit2007_top);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inMutable = true;
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap bmp = BitmapFactory.decodeResource(getResources(), R.drawable.fit2007_top, opts);
+            if (bmp != null) {
+                if (!bmp.isMutable()) {
+                    Bitmap mut = bmp.copy(Bitmap.Config.ARGB_8888, true);
+                    bmp.recycle();
+                    bmp = mut;
+                }
+                RealisticCarRecolorer.recolorSpriteInPlace(bmp, colorId);
+                if (fitTopBmp != null && !fitTopBmp.isRecycled()) fitTopBmp.recycle();
+                fitTopBmp = bmp;
+            }
         } catch (Exception ignored) {}
     }
 

@@ -434,6 +434,10 @@ public class MainActivity extends Activity {
                 car3dView.setCarProfile(activeCarProfile);
                 car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
             }
+            if (calibOverlayView != null) {
+                calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+                calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
+            }
             update360HudLabel();
         }
         String bordoPlate = PlateGenerator.readSavedRegisCarPlate();
@@ -844,7 +848,11 @@ public class MainActivity extends Activity {
         }
         String visualTag = (stitchConfig != null && stitchConfig.useRealisticCar && isActiveCarHondaFit2007())
                 ? "Foto Realista" : "Modelo 3D";
-        tv360CarHud.setText(activeCarProfile.name + " [" + visualTag + "]  •  " + modeName + "  •  Arraste 360°");
+        String colorSuffix = "";
+        if (!RealisticCarRecolorer.COLOR_ORIGINAL.equalsIgnoreCase(activeCarProfile.paintColorId)) {
+            colorSuffix = " • " + RealisticCarRecolorer.getColorById(activeCarProfile.paintColorId).name;
+        }
+        tv360CarHud.setText(activeCarProfile.name + colorSuffix + " [" + visualTag + "]  •  " + modeName + "  •  Arraste 360°");
     }
 
     private void rebuild360BottomDock() {
@@ -1494,11 +1502,47 @@ public class MainActivity extends Activity {
                         activeCarProfile = list.get(which);
                         CarProfileSync.saveActiveCarProfile(activeCarProfile);
                         if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+                        if (calibOverlayView != null) {
+                            calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+                            calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
+                        }
                         update360HudLabel();
-                        Toast.makeText(MainActivity.this, "Modelo 3D atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Modelo atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("🎨 Trocar Cor do Carro", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        open360ColorPickerDialog();
                     }
                 })
                 .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    private void open360ColorPickerDialog() {
+        final List<RealisticCarRecolorer.PaintColorOption> opts = RealisticCarRecolorer.getColorOptions();
+        String[] labels = new String[opts.size()];
+        String curCid = activeCarProfile != null ? activeCarProfile.paintColorId : RealisticCarRecolorer.COLOR_ORIGINAL;
+        for (int i = 0; i < opts.size(); i++) {
+            RealisticCarRecolorer.PaintColorOption o = opts.get(i);
+            labels[i] = o.name + (o.id.equalsIgnoreCase(curCid) ? "   [ATUAL]" : "");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Cor da Pintura (Realista & 3D) — " + (activeCarProfile != null ? activeCarProfile.name : "Carro"))
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        RealisticCarRecolorer.PaintColorOption chosen = opts.get(which);
+                        if (activeCarProfile != null) {
+                            activeCarProfile = activeCarProfile.withPaintColorId(chosen.id);
+                            CarProfileSync.saveActiveCarProfile(activeCarProfile);
+                            if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+                            if (calibOverlayView != null) calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
+                            update360HudLabel();
+                            Toast.makeText(MainActivity.this, "Cor aplicada no 360°: " + chosen.name, Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
                 .show();
     }
 
@@ -1573,6 +1617,9 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         calibOverlayView.setConfig(stitchConfig);
         calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+        if (activeCarProfile != null) {
+            calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
+        }
         calibOverlayView.setSelection(calibSelectedCam, calibSelectedCorner);
         calibOverlayView.setListener(new StitchHandlesOverlayView.HandleListener() {
             @Override public void onSelectionChanged(int camIdx, int cornerIdx) {

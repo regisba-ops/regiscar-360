@@ -31,13 +31,25 @@ public class CarProfileSync {
         public final String subtitle;
         public final int bodyType;
         public final int paintColor;
+        public final String paintColorId;
 
-        public Car3DProfile(String id, String name, String subtitle, int bodyType, int paintColor) {
+        public Car3DProfile(String id, String name, String subtitle, int bodyType, int paintColor, String paintColorId) {
             this.id = id;
             this.name = name;
             this.subtitle = subtitle;
             this.bodyType = bodyType;
             this.paintColor = paintColor;
+            this.paintColorId = (paintColorId == null || paintColorId.isEmpty())
+                    ? RealisticCarRecolorer.COLOR_ORIGINAL : paintColorId;
+        }
+
+        public Car3DProfile withPaintColorId(String newColorId) {
+            String cid = (newColorId == null || newColorId.isEmpty())
+                    ? RealisticCarRecolorer.COLOR_ORIGINAL : newColorId;
+            int rgb = RealisticCarRecolorer.COLOR_ORIGINAL.equalsIgnoreCase(cid)
+                    ? inferPaintColor(((id != null ? id : "") + " " + (name != null ? name : "") + " " + (subtitle != null ? subtitle : "")).toLowerCase(Locale.US))
+                    : RealisticCarRecolorer.getColorById(cid).swatchColor;
+            return new Car3DProfile(id, name, subtitle, bodyType, rgb, cid);
         }
 
         public String getBodyLabel() {
@@ -70,7 +82,8 @@ public class CarProfileSync {
                 String id = o.optString("id", "honda_fit_2007_prata");
                 String name = o.optString("name", "Honda Fit 2007 Prata");
                 String sub = o.optString("subtitle", "Hatchback • Prata Metálico");
-                return fromMetadata(id, name, sub);
+                String paintColorId = o.optString("paintColor", "");
+                return fromMetadata(id, name, sub, paintColorId);
             }
         } catch (Exception ignored) {}
         return getAllBuiltInProfiles().get(0); // Default: Honda Fit 2007 Prata
@@ -83,6 +96,7 @@ public class CarProfileSync {
             o.put("id", p.id);
             o.put("name", p.name);
             o.put("subtitle", p.subtitle);
+            o.put("paintColor", p.paintColorId);
             FileOutputStream fos = new FileOutputStream(getSyncFile());
             fos.write(o.toString().getBytes("UTF-8"));
             fos.flush();
@@ -91,10 +105,27 @@ public class CarProfileSync {
     }
 
     public static Car3DProfile fromMetadata(String id, String name, String subtitle) {
+        return fromMetadata(id, name, subtitle, "");
+    }
+
+    public static Car3DProfile fromMetadata(String id, String name, String subtitle, String explicitColorId) {
         String all = ((id != null ? id : "") + " " + (name != null ? name : "") + " " + (subtitle != null ? subtitle : "")).toLowerCase(Locale.US);
         int body = inferBodyType(all);
-        int color = inferPaintColor(all);
-        return new Car3DProfile(id, name, subtitle, body, color);
+        String resolvedColorId = (explicitColorId != null && !explicitColorId.trim().isEmpty())
+                ? explicitColorId.trim().toLowerCase(Locale.US)
+                : inferPaintColorId(all);
+        int color;
+        if (!RealisticCarRecolorer.COLOR_ORIGINAL.equalsIgnoreCase(resolvedColorId)) {
+            color = RealisticCarRecolorer.getColorById(resolvedColorId).swatchColor;
+        } else {
+            color = inferPaintColor(all);
+        }
+        return new Car3DProfile(id, name, subtitle, body, color, resolvedColorId);
+    }
+
+    private static String inferPaintColorId(String s) {
+        if (s.contains("grafite")) return "grafite";
+        return RealisticCarRecolorer.COLOR_ORIGINAL;
     }
 
     private static int inferBodyType(String s) {
@@ -134,7 +165,8 @@ public class CarProfileSync {
 
     public static List<Car3DProfile> getAllBuiltInProfiles() {
         List<Car3DProfile> l = new ArrayList<Car3DProfile>();
-        l.add(fromMetadata("honda_fit_2007_prata", "Honda Fit 2007 Prata", "Hatchback • 1ª Geração • Prata Metálico"));
+        l.add(fromMetadata("honda_fit_2007_prata", "Honda Fit 2007 Prata", "Hatchback • 1ª Geração • Prata Metálico", "original"));
+        l.add(fromMetadata("honda_fit_2007_grafite", "Honda Fit 2007 Grafite", "Hatchback • 1ª Geração • Cinza Grafite Metálico", "grafite"));
         l.add(fromMetadata("honda_hrv_2021_prata", "Honda HR-V 2021 Prata", "SUV Compacto • Prata Metálico"));
         l.add(fromMetadata("honda_hrv_2027_prata", "Honda HR-V 2027 Prata", "SUV Coupé • Prata Metálico"));
         l.add(fromMetadata("honda_crv_2015_prata", "Honda CR-V 2015 Prata", "SUV Médio • Prata Metálico"));
