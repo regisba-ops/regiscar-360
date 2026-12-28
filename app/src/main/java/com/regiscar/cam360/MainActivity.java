@@ -77,19 +77,36 @@ public class MainActivity extends Activity {
     private DvrTransferServer transferServer;
     private UpdateManager updateManager;
     private LiveCameraController liveCam;
+    private AvmSharedCameraClient avmBridge;
+    private StitchConfig stitchConfig;
 
-    // 360 3D Simulator state (synced with Garage)
+    // 360 3D Simulator + GPU Image Stitching state (synced with Garage)
     private CarProfileSync.Car3DProfile activeCarProfile;
     private Car3DGlView car3dView;
-    private TextureView bgFeed360Texture;
+    private SurfaceTexture stitchOesTexture;
+    private Surface stitchDvrSurface;
     private MediaPlayer bgDvrPlayer;
-    private int bgMode360 = 0; // 0=Estúdio, 1=Câmera Real (Camera2), 2=Vídeo DVR
     private int active360ViewMode = Car3DGlView.VIEW_3D_FRONT;
     private boolean doorsOpen360 = false;
     private boolean transparentChassis360 = false;
     private boolean hazardLights360 = false;
+    private boolean calibDrawerOpen = false;
     private LinearLayout dock360Bar;
+    private FrameLayout calibDrawerHolder;
     private TextView tv360CarHud;
+    private TextView tv360FeedBadge;
+    private String lastFeedBadgeText = "Conectando câmeras 360°...";
+    private boolean lastFeedBadgeLive = false;
+    private boolean autoFallbackTriedAvm = false;
+    private final Runnable avmAutoTimeoutTask = new Runnable() {
+        @Override public void run() {
+            if (activeTab == TAB_360 && stitchConfig != null
+                    && stitchConfig.sourceMode == StitchConfig.SRC_AUTO
+                    && (avmBridge == null || !avmBridge.isStreaming())) {
+                fallbackAfterLiveUnavailable();
+            }
+        }
+    };
 
     // Top bar views
     private LinearLayout tabsBar;
@@ -118,9 +135,11 @@ public class MainActivity extends Activity {
 
     // Live camera tab state
     private TextureView liveTexture;
+    private ImageView liveAvmImage;
     private TextView tvLiveStatus;
     private List<LiveCameraController.CameraInfo> detectedCams = new ArrayList<LiveCameraController.CameraInfo>();
     private int selectedCamIdx = 0;
+    private volatile boolean convertingLiveAvm = false;
 
     private final Runnable seekTicker = new Runnable() {
         @Override
@@ -151,21 +170,90 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         updateManager = new UpdateManager(this);
+        stitchConfig = StitchConfig.load(this);
         plateText = PlateGenerator.readSavedRegisCarPlate();
         activeCarProfile = CarProfileSync.loadActiveCarProfile();
         transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
             @Override public DvrScanner.ScanResult getCurrentScan() { return scanResult; }
         });
         liveCam = new LiveCameraController(this, new LiveCameraController.StatusListener() {
-            @Override public void onCameraStatus(final String status, final boolean active) {
+            @Override public void onCameraStatus(final String status, final boolean active, final boolean inUseError) {
                 ui.post(new Runnable() {
                     @Override public void run() {
-                        if (tvLiveStatus != null) {
+                        if (activeTab == TAB_LIVE && tvLiveStatus != null) {
                             tvLiveStatus.setText(status);
                             tvLiveStatus.setTextColor(active ? GREEN : AMBER);
+                            if (inUseError && avmBridge != null) {
+                                tvLiveStatus.setText("Camera2 em uso pelo 360 original • conectando AVM Bridge ao vivo...");
+                                avmBridge.connect();
+                            }
+                        } else if (activeTab == TAB_360) {
+                            update360FeedBadge(status, active);
+                            if (active && car3dView != null) {
+                                car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                            } else if (!active && (inUseError || (status != null && !status.startsWith("Abrindo")))
+                                    && stitchConfig.sourceMode == StitchConfig.SRC_AUTO && !autoFallbackTriedAvm) {
+                                autoFallbackTriedAvm = true;
+                                startAvmBridgeFor360();
+                            }
                         }
                     }
                 });
+            }
+        });
+        avmBridge = new AvmSharedCameraClient(this, new AvmSharedCameraClient.FrameListener() {
+            @Override public void onAvmStatus(final String status, final boolean live) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (activeTab == TAB_LIVE && tvLiveStatus != null) {
+                            tvLiveStatus.setText(status);
+                            tvLiveStatus.setTextColor(live ? GREEN : AMBER);
+                        } else if (activeTab == TAB_360) {
+                            update360FeedBadge(status, live);
+                            if (live) {
+                                ui.removeCallbacks(avmAutoTimeoutTask);
+                                if (car3dView != null) {
+                                    car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_YUV_SINGLE);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            @Override public void onAvmYuvFrame(byte[] nv21Data, int width, int height) {
+                if (activeTab == TAB_360 && car3dView != null) {
+                    car3dView.pushAvmYuvFrame(nv21Data, width, height);
+                } else if (activeTab == TAB_LIVE && liveAvmImage != null && !convertingLiveAvm) {
+                    convertingLiveAvm = true;
+                    final byte[] copy = new byte[nv21Data.length];
+                    System.arraycopy(nv21Data, 0, copy, 0, nv21Data.length);
+                    final int fw = width, fh = height;
+                    bg.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                android.graphics.YuvImage yuv = new android.graphics.YuvImage(copy, android.graphics.ImageFormat.NV21, fw, fh, null);
+                                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                yuv.compressToJpeg(new android.graphics.Rect(0, 0, fw, fh), 75, baos);
+                                byte[] jpg = baos.toByteArray();
+                                final Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                                if (bmp != null) {
+                                    ui.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (liveAvmImage != null && activeTab == TAB_LIVE) {
+                                                liveAvmImage.setVisibility(View.VISIBLE);
+                                                liveAvmImage.setImageBitmap(bmp);
+                                            }
+                                            convertingLiveAvm = false;
+                                        }
+                                    });
+                                    return;
+                                }
+                            } catch (Exception ignored) {}
+                            convertingLiveAvm = false;
+                        }
+                    });
+                }
             }
         });
 
@@ -186,16 +274,23 @@ public class MainActivity extends Activity {
             if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
             update360HudLabel();
         }
-        if (car3dView != null) { try { car3dView.onResume(); } catch (Exception ignored) {} }
+        if (car3dView != null) {
+            try { car3dView.onResume(); } catch (Exception ignored) {}
+            if (activeTab == TAB_360 && stitchOesTexture != null) {
+                startStitchFeedFor360();
+            }
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         ui.removeCallbacks(seekTicker);
+        ui.removeCallbacks(avmAutoTimeoutTask);
         stopBg360Feed();
         if (car3dView != null) { try { car3dView.onPause(); } catch (Exception ignored) {} }
         if (liveCam != null) liveCam.closeCamera();
+        if (avmBridge != null) avmBridge.disconnect();
         try {
             if (mediaPlayer != null && mediaPlayer.isPlaying()) mediaPlayer.pause();
         } catch (Exception ignored) {}
@@ -204,9 +299,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(seekTicker);
+        ui.removeCallbacks(avmAutoTimeoutTask);
         stopBg360Feed();
         releaseMediaPlayer();
         if (liveCam != null) liveCam.closeCamera();
+        if (avmBridge != null) avmBridge.disconnect();
         if (transferServer != null) transferServer.stop();
         bg.shutdownNow();
         super.onDestroy();
@@ -233,6 +330,7 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         rescanMediaAsync();
         if (activeTab == TAB_LIVE) renderActiveTab();
+        else if (activeTab == TAB_360 && stitchOesTexture != null) startStitchFeedFor360();
     }
 
     // ---- ROOT UI ----
@@ -336,13 +434,16 @@ public class MainActivity extends Activity {
     }
 
     private void renderActiveTab() {
+        ui.removeCallbacks(avmAutoTimeoutTask);
         stopBg360Feed();
         releaseMediaPlayer();
         if (car3dView != null) {
             try { car3dView.onPause(); } catch (Exception ignored) {}
             car3dView = null;
         }
+        stitchOesTexture = null;
         if (liveCam != null) liveCam.closeCamera();
+        if (avmBridge != null) avmBridge.disconnect();
         contentFrame.removeAllViews();
 
         if (activeTab == TAB_360) render360SimTab();
@@ -352,7 +453,7 @@ public class MainActivity extends Activity {
         else renderLiveCameraTab();
     }
 
-    // ---- TAB 0: 360° 3D PANORAMIC VIEW (LEFT TOP-DOWN + RIGHT MULTI-ANGLE SYNCED WITH GARAGE) ----
+    // ---- TAB 0: 360° 3D PANORAMIC VIEW + REAL GPU IMAGE STITCHING (BIRD'S-EYE + 3D BOWL) ----
     private void render360SimTab() {
         if (activeCarProfile == null) activeCarProfile = CarProfileSync.loadActiveCarProfile();
 
@@ -361,32 +462,13 @@ public class MainActivity extends Activity {
         root.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Main Dual-Viewport OpenGL ES 3D Stage (with optional live Camera2 / DVR Video feed behind right panel!)
+        // Main Dual-Viewport OpenGL ES 2.0 3D Stage (with integrated GPU Image Stitching!)
         FrameLayout stage = new FrameLayout(this);
         stage.setBackground(makeRounded(Color.BLACK, STROKE, 14, 1));
         stage.setPadding(dp(2), dp(2), dp(2), dp(2));
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         stage.setLayoutParams(stLp);
-
-        bgFeed360Texture = new TextureView(this);
-        FrameLayout.LayoutParams bgLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        bgLp.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.34f) - dp(16);
-        bgFeed360Texture.setLayoutParams(bgLp);
-        bgFeed360Texture.setVisibility(bgMode360 == 0 ? View.GONE : View.VISIBLE);
-        bgFeed360Texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-            @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                startBg360FeedIfNeeded();
-            }
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
-            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) {
-                stopBg360Feed();
-                return true;
-            }
-            @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
-        });
-        stage.addView(bgFeed360Texture);
 
         car3dView = new Car3DGlView(this, true);
         car3dView.setLayoutParams(new FrameLayout.LayoutParams(
@@ -396,12 +478,18 @@ public class MainActivity extends Activity {
         car3dView.setDoorsOpen(doorsOpen360);
         car3dView.setTransparentChassis(transparentChassis360);
         car3dView.setHazardLights(hazardLights360);
-        car3dView.setCameraOverlayMode(bgMode360 != 0);
+        car3dView.setStitchConfig(stitchConfig);
         car3dView.setInteractionListener(new Car3DGlView.ViewInteractionListener() {
             @Override public void onViewModeChanged(int newMode) {
                 active360ViewMode = newMode;
                 rebuild360BottomDock();
                 update360HudLabel();
+            }
+        });
+        car3dView.setSurfaceReadyListener(new Car3DGlView.SurfaceReadyListener() {
+            @Override public void onOesSurfaceTextureReady(SurfaceTexture surfaceTexture) {
+                stitchOesTexture = surfaceTexture;
+                startStitchFeedFor360();
             }
         });
         stage.addView(car3dView);
@@ -428,6 +516,24 @@ public class MainActivity extends Activity {
         tlLp.topMargin = dp(10);
         tvTopLeft.setLayoutParams(tlLp);
         stage.addView(tvTopLeft);
+
+        // Bottom-Left Live Camera / Stitching Status Badge (tap to switch source or calibrate!)
+        tv360FeedBadge = new TextView(this);
+        tv360FeedBadge.setText(lastFeedBadgeText);
+        tv360FeedBadge.setTextColor(lastFeedBadgeLive ? GREEN : AMBER);
+        tv360FeedBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv360FeedBadge.setTypeface(null, Typeface.BOLD);
+        tv360FeedBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        tv360FeedBadge.setBackground(makeRounded(Color.parseColor("#D80A0E14"), lastFeedBadgeLive ? GREEN : STROKE, 10, 1));
+        FrameLayout.LayoutParams blLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+        blLp.leftMargin = dp(10);
+        blLp.bottomMargin = dp(10);
+        tv360FeedBadge.setLayoutParams(blLp);
+        tv360FeedBadge.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleCalibDrawer(); }
+        });
+        stage.addView(tv360FeedBadge);
 
         // Top-Right HUD Pill (Active Garage Car + Angle + Orbit tip)
         tv360CarHud = new TextView(this);
@@ -480,9 +586,21 @@ public class MainActivity extends Activity {
         steerBox.addView(sbSteer);
         stage.addView(steerBox);
 
+        // Live Image Stitching Calibration & Video Source Overlay Drawer (Right side)
+        calibDrawerHolder = new FrameLayout(this);
+        FrameLayout.LayoutParams cdLp = new FrameLayout.LayoutParams(
+                dp(390), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+        cdLp.topMargin = dp(44);
+        cdLp.bottomMargin = dp(48);
+        cdLp.rightMargin = dp(10);
+        calibDrawerHolder.setLayoutParams(cdLp);
+        calibDrawerHolder.setVisibility(calibDrawerOpen ? View.VISIBLE : View.GONE);
+        stage.addView(calibDrawerHolder);
+        if (calibDrawerOpen) rebuildCalibDrawer();
+
         root.addView(stage);
 
-        // OEM-Style Bottom Camera Angles & Controls Bar (like the reference head-unit 360 app!)
+        // OEM-Style Bottom Camera Angles & Controls Bar
         dock360Bar = new LinearLayout(this);
         dock360Bar.setOrientation(LinearLayout.HORIZONTAL);
         dock360Bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -589,15 +707,16 @@ public class MainActivity extends Activity {
         });
         dock360Bar.addView(bHaz);
 
-        // Cycle 3D Background Feed: Estúdio | Câmera Real | Vídeo DVR
-        String bgLabel = (bgMode360 == 0) ? "Estúdio" : (bgMode360 == 1 ? "Câm. Real" : "Fundo DVR");
-        Button bBg = makeBtn(bgLabel, bgMode360 == 0 ? BTN : Color.parseColor("#0F2D24"), bgMode360 == 0 ? TXT1 : GREEN);
-        bBg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bBg.setLayoutParams(lpWeight(1.05f, 5));
-        bBg.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { cycleBg360Mode(); }
+        // Open Image Stitching Calibration & Live Video Source Drawer
+        Button bStitch = makeBtn(calibDrawerOpen ? "Stitch ON" : "⚙ Stitch",
+                calibDrawerOpen ? GREEN : Color.parseColor("#0F2D24"),
+                calibDrawerOpen ? BG : GREEN);
+        bStitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bStitch.setLayoutParams(lpWeight(1.08f, 5));
+        bStitch.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleCalibDrawer(); }
         });
-        dock360Bar.addView(bBg);
+        dock360Bar.addView(bStitch);
 
         // Switch Garage Car Model right inside 360 view
         Button bCar = makeBtn("Carro", Color.parseColor("#1D2E42"), ACCENT);
@@ -609,61 +728,343 @@ public class MainActivity extends Activity {
         dock360Bar.addView(bCar);
     }
 
-    private void cycleBg360Mode() {
-        stopBg360Feed();
-        bgMode360 = (bgMode360 + 1) % 3;
-        if (bgMode360 == 2 && scanResult.videos.isEmpty()) {
-            bgMode360 = 0; // Skip DVR background if no USB DVR video found
-            Toast.makeText(this, "Fundo: Estúdio 3D (nenhum vídeo DVR no USB)", Toast.LENGTH_SHORT).show();
+    private void update360FeedBadge(String txt, boolean live) {
+        lastFeedBadgeText = txt;
+        lastFeedBadgeLive = live;
+        if (tv360FeedBadge != null) {
+            tv360FeedBadge.setText(txt);
+            tv360FeedBadge.setTextColor(live ? GREEN : AMBER);
+            tv360FeedBadge.setBackground(makeRounded(Color.parseColor("#D80A0E14"), live ? GREEN : STROKE, 10, 1));
         }
-        if (bgFeed360Texture != null) {
-            bgFeed360Texture.setVisibility(bgMode360 == 0 ? View.GONE : View.VISIBLE);
-        }
-        if (car3dView != null) {
-            car3dView.setCameraOverlayMode(bgMode360 != 0);
-        }
-        if (bgMode360 != 0) {
-            startBg360FeedIfNeeded();
+    }
+
+    private void toggleCalibDrawer() {
+        calibDrawerOpen = !calibDrawerOpen;
+        if (calibDrawerHolder != null) {
+            calibDrawerHolder.setVisibility(calibDrawerOpen ? View.VISIBLE : View.GONE);
+            if (calibDrawerOpen) rebuildCalibDrawer();
         }
         rebuild360BottomDock();
     }
 
-    private void startBg360FeedIfNeeded() {
-        if (bgFeed360Texture == null || !bgFeed360Texture.isAvailable()) return;
-        stopBg360Feed();
-        if (bgMode360 == 1) {
-            List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
-            if (cams.isEmpty()) {
-                Toast.makeText(this, "Nenhuma câmera Camera2 disponível para fundo ao vivo", Toast.LENGTH_SHORT).show();
-            } else {
-                liveCam.openCamera(cams.get(0), bgFeed360Texture);
-                Toast.makeText(this, "Fundo: Câmera Real ao Vivo + Carro 3D sobreposto!", Toast.LENGTH_SHORT).show();
-            }
-        } else if (bgMode360 == 2 && !scanResult.videos.isEmpty()) {
-            try {
-                DvrScanner.MediaEntry latest = scanResult.videos.get(0);
-                bgDvrPlayer = new MediaPlayer();
-                bgDvrPlayer.setDataSource(latest.file.getAbsolutePath());
-                bgDvrPlayer.setSurface(new Surface(bgFeed360Texture.getSurfaceTexture()));
-                bgDvrPlayer.setLooping(true);
-                bgDvrPlayer.setVolume(0f, 0f);
-                bgDvrPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                    @Override public void onPrepared(MediaPlayer mp) { mp.start(); }
+    private void rebuildCalibDrawer() {
+        if (calibDrawerHolder == null) return;
+        calibDrawerHolder.removeAllViews();
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackground(makeRounded(Color.parseColor("#EB0D131C"), ACCENT, 14, 1));
+        sv.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        // Header
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView ttl = new TextView(this);
+        ttl.setText("IMAGE STITCHING 360° & CÂMERAS");
+        ttl.setTextColor(ACCENT);
+        ttl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ttl.setTypeface(null, Typeface.BOLD);
+        ttl.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(ttl);
+
+        TextView bClose = makePill("✕", BTN, TXT1);
+        bClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleCalibDrawer(); }
+        });
+        hdr.addView(bClose);
+        col.addView(hdr);
+
+        TextView lblSrc = new TextView(this);
+        lblSrc.setText("FONTE DE VÍDEO (AUTO CONECTA AO ABRIR)");
+        lblSrc.setTextColor(TXT2);
+        lblSrc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        lblSrc.setTypeface(null, Typeface.BOLD);
+        lblSrc.setPadding(0, dp(8), 0, dp(4));
+        col.addView(lblSrc);
+
+        // 2x3 Grid of Source Buttons
+        int[][] srcRows = new int[][]{
+                {StitchConfig.SRC_AUTO, StitchConfig.SRC_CAMERA2, StitchConfig.SRC_AVM_AMAP},
+                {StitchConfig.SRC_DVR_2X2, StitchConfig.SRC_DEMO_2X2, StitchConfig.SRC_STUDIO}
+        };
+        for (int[] rowIds : srcRows) {
+            LinearLayout r = new LinearLayout(this);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+            rlp.bottomMargin = dp(5);
+            r.setLayoutParams(rlp);
+            for (int i = 0; i < rowIds.length; i++) {
+                final int mode = rowIds[i];
+                boolean sel = (stitchConfig.sourceMode == mode);
+                Button b = makeBtn(StitchConfig.getSourceLabel(mode), sel ? ACCENT : BTN, sel ? BG : TXT1);
+                b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 4));
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        stitchConfig.sourceMode = mode;
+                        stitchConfig.save(MainActivity.this);
+                        startStitchFeedFor360();
+                        rebuildCalibDrawer();
+                    }
                 });
-                bgDvrPlayer.prepareAsync();
-                Toast.makeText(this, "Fundo: Vídeo DVR " + latest.dateFolder + " " + latest.timeLabel, Toast.LENGTH_SHORT).show();
-            } catch (Exception e) {
-                Toast.makeText(this, "Erro no fundo DVR: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                r.addView(b);
             }
+            col.addView(r);
+        }
+
+        // Calibration Sliders (Real-time GPU Uniforms!)
+        addStitchSlider(col, "Desdistorção Fisheye (k1)", Math.round(stitchConfig.fisheyeK1 * 100), 75,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.fisheyeK1 = p / 100f;
+                        applyStitchConfigLive();
+                        return String.format(Locale.US, "%.2f", stitchConfig.fisheyeK1);
+                    }
+                });
+
+        addStitchSlider(col, "Escala IPM (Zoom Vista Aérea)", Math.round((stitchConfig.ipmScale - 0.60f) * 100), 100,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.ipmScale = 0.60f + p / 100f;
+                        applyStitchConfigLive();
+                        return String.format(Locale.US, "%.2fx", stitchConfig.ipmScale);
+                    }
+                });
+
+        addStitchSlider(col, "Suavização de Costura (Seam Blend)", Math.round((stitchConfig.seamBlend - 0.04f) * 100), 32,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.seamBlend = 0.04f + p / 100f;
+                        applyStitchConfigLive();
+                        return Math.round(stitchConfig.seamBlend * 100) + "%";
+                    }
+                });
+
+        addStitchSlider(col, "Curvatura Tigela 3D (Bowl)", Math.round((stitchConfig.bowlHeight - 0.40f) * 50), 90,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.bowlHeight = 0.40f + p / 50f;
+                        applyStitchConfigLive();
+                        return String.format(Locale.US, "%.2f", stitchConfig.bowlHeight);
+                    }
+                });
+
+        addStitchSlider(col, "Brilho / Equalização", Math.round((stitchConfig.exposureGain - 0.70f) * 100), 75,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.exposureGain = 0.70f + p / 100f;
+                        applyStitchConfigLive();
+                        return String.format(Locale.US, "%.2fx", stitchConfig.exposureGain);
+                    }
+                });
+
+        addStitchSlider(col, "Recorte Bordas das Lentes", Math.round(stitchConfig.cropMargin * 100), 14,
+                new SliderCb() {
+                    @Override public String onVal(int p) {
+                        stitchConfig.cropMargin = p / 100f;
+                        applyStitchConfigLive();
+                        return p + "%";
+                    }
+                });
+
+        // Bottom actions: Quadrant Order + Reset Defaults
+        LinearLayout foot = new LinearLayout(this);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        flp.topMargin = dp(8);
+        foot.setLayoutParams(flp);
+
+        Button bQuad = makeBtn("Ordem: " + stitchConfig.getQuadPresetLabel(), BTN, ACCENT);
+        bQuad.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bQuad.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
+        bQuad.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.quadPreset = (stitchConfig.quadPreset + 1) % 4;
+                applyStitchConfigLive();
+                rebuildCalibDrawer();
+            }
+        });
+
+        Button bReset = makeBtn("Resetar", BTN, AMBER);
+        bReset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bReset.setLayoutParams(lpWeight(0.75f, 6));
+        bReset.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.resetDefaults();
+                applyStitchConfigLive();
+                rebuildCalibDrawer();
+                Toast.makeText(MainActivity.this, "Calibração Image Stitching restaurada!", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        foot.addView(bQuad);
+        foot.addView(bReset);
+        col.addView(foot);
+
+        sv.addView(col);
+        calibDrawerHolder.addView(sv);
+    }
+
+    private interface SliderCb {
+        String onVal(int progress);
+    }
+
+    private void addStitchSlider(LinearLayout parent, String title, int cur, int max, final SliderCb cb) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(4);
+        row.setLayoutParams(rlp);
+
+        TextView lbl = new TextView(this);
+        lbl.setText(title);
+        lbl.setTextColor(TXT1);
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lbl.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(lbl);
+
+        final TextView val = new TextView(this);
+        val.setTextColor(ACCENT);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        val.setTypeface(null, Typeface.BOLD);
+        row.addView(val);
+        parent.addView(row);
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max);
+        int clamped = Math.max(0, Math.min(max, cur));
+        sb.setProgress(clamped);
+        val.setText(cb.onVal(clamped));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) val.setText(cb.onVal(progress));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        parent.addView(sb);
+    }
+
+    private void applyStitchConfigLive() {
+        stitchConfig.save(this);
+        if (car3dView != null) car3dView.setStitchConfig(stitchConfig);
+    }
+
+    private void startStitchFeedFor360() {
+        ui.removeCallbacks(avmAutoTimeoutTask);
+        stopBg360Feed();
+        autoFallbackTriedAvm = false;
+        if (car3dView == null) return;
+        car3dView.setStitchConfig(stitchConfig);
+
+        int mode = stitchConfig.sourceMode;
+        if (mode == StitchConfig.SRC_STUDIO) {
+            car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
+            update360FeedBadge("○ Estúdio 3D • Toque em ⚙ Stitch p/ câmeras", false);
+            return;
+        }
+        if (mode == StitchConfig.SRC_DEMO_2X2) {
+            car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_DEMO_2X2);
+            update360FeedBadge("● STITCHING 360° • Simulador Fisheye 2×2 (4 Câm.)", true);
+            return;
+        }
+        if (mode == StitchConfig.SRC_DVR_2X2) {
+            startDvrStitchFeed();
+            return;
+        }
+        if (mode == StitchConfig.SRC_AVM_AMAP) {
+            startAvmBridgeFor360();
+            return;
+        }
+        if (mode == StitchConfig.SRC_CAMERA2) {
+            startCamera2StitchFeed(false);
+            return;
+        }
+
+        // SRC_AUTO: 1) Try Direct Camera2 2x2 Grid -> 2) AVM AMapService Bridge -> 3) USB DVR 2x2 -> 4) Studio
+        startCamera2StitchFeed(true);
+    }
+
+    private void startCamera2StitchFeed(boolean allowFallback) {
+        List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
+        if (!cams.isEmpty() && stitchOesTexture != null) {
+            update360FeedBadge("Conectando Camera2 2×2 (" + cams.get(0).label + ")...", false);
+            liveCam.openCameraToSurfaceTexture(cams.get(0), stitchOesTexture);
+        } else if (allowFallback) {
+            autoFallbackTriedAvm = true;
+            startAvmBridgeFor360();
+        } else {
+            if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
+            update360FeedBadge("Nenhuma câmera Camera2 livre • tente AVM Bridge", false);
+        }
+    }
+
+    private void startAvmBridgeFor360() {
+        update360FeedBadge("Conectando AVM Ao Vivo (com.ivicar.avm Bridge)...", false);
+        boolean boundOk = avmBridge != null && avmBridge.connect();
+        if (stitchConfig.sourceMode == StitchConfig.SRC_AUTO) {
+            if (!boundOk) {
+                fallbackAfterLiveUnavailable();
+            } else {
+                ui.removeCallbacks(avmAutoTimeoutTask);
+                ui.postDelayed(avmAutoTimeoutTask, 2600);
+            }
+        } else if (!boundOk) {
+            if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
+        }
+    }
+
+    private void fallbackAfterLiveUnavailable() {
+        if (avmBridge != null) avmBridge.disconnect();
+        if (!scanResult.videos.isEmpty() && stitchOesTexture != null) {
+            startDvrStitchFeed();
+        } else {
+            if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
+            update360FeedBadge("○ Sem câmera ao vivo • Toque em ⚙ Stitch p/ Teste 2×2", false);
+        }
+    }
+
+    private void startDvrStitchFeed() {
+        if (scanResult.videos.isEmpty() || stitchOesTexture == null) {
+            if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
+            update360FeedBadge("Nenhum vídeo DVR 2×2 no USB • use Teste Fisheye 2×2", false);
+            return;
+        }
+        try {
+            DvrScanner.MediaEntry latest = scanResult.videos.get(0);
+            bgDvrPlayer = new MediaPlayer();
+            bgDvrPlayer.setDataSource(latest.file.getAbsolutePath());
+            stitchDvrSurface = new Surface(stitchOesTexture);
+            bgDvrPlayer.setSurface(stitchDvrSurface);
+            bgDvrPlayer.setLooping(true);
+            bgDvrPlayer.setVolume(0f, 0f);
+            bgDvrPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    mp.start();
+                    if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                }
+            });
+            bgDvrPlayer.prepareAsync();
+            update360FeedBadge("● STITCHING 360° • DVR 4-Câm (" + latest.dateFolder + " " + latest.timeLabel + ")", true);
+        } catch (Exception e) {
+            update360FeedBadge("Erro DVR Stitching: " + e.getMessage(), false);
         }
     }
 
     private void stopBg360Feed() {
         if (liveCam != null) liveCam.closeCamera();
+        if (avmBridge != null) avmBridge.disconnect();
         if (bgDvrPlayer != null) {
             try { bgDvrPlayer.stop(); } catch (Exception ignored) {}
             try { bgDvrPlayer.release(); } catch (Exception ignored) {}
             bgDvrPlayer = null;
+        }
+        if (stitchDvrSurface != null) {
+            try { stitchDvrSurface.release(); } catch (Exception ignored) {}
+            stitchDvrSurface = null;
         }
     }
 
@@ -705,6 +1106,12 @@ public class MainActivity extends Activity {
                             refreshDvrListUi();
                         } else if (activeTab == TAB_PHOTOS) {
                             renderPhotosTab();
+                        } else if (activeTab == TAB_360 && !res.videos.isEmpty()
+                                && stitchConfig != null
+                                && stitchConfig.sourceMode == StitchConfig.SRC_AUTO
+                                && !lastFeedBadgeLive && stitchOesTexture != null) {
+                            // If live camera wasn't active yet and USB DVR videos just finished scanning, start real 4-cam DVR stitching!
+                            startDvrStitchFeed();
                         }
                     }
                 });
@@ -1567,6 +1974,8 @@ public class MainActivity extends Activity {
             pill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     selectedCamIdx = idx;
+                    if (avmBridge != null) avmBridge.disconnect();
+                    if (liveAvmImage != null) liveAvmImage.setVisibility(View.GONE);
                     if (liveTexture != null && liveTexture.isAvailable()) {
                         liveCam.openCamera(ci, liveTexture);
                     }
@@ -1575,11 +1984,26 @@ public class MainActivity extends Activity {
             bar.addView(pill);
         }
 
+        TextView btnAvmBridge = makePill("AVM Ao Vivo (Bridge)", Color.parseColor("#0F2D24"), GREEN);
+        addMarginStart(btnAvmBridge, 6);
+        btnAvmBridge.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveCam.closeCamera();
+                if (avmBridge != null) avmBridge.connect();
+            }
+        });
+        bar.addView(btnAvmBridge);
+
         TextView btnSnap = makePill("Capturar Foto", BTN, GREEN);
         addMarginStart(btnSnap, 8);
         btnSnap.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (liveTexture != null && liveTexture.isAvailable()) {
+                if (liveAvmImage != null && liveAvmImage.getVisibility() == View.VISIBLE && liveAvmImage.getDrawable() != null) {
+                    liveAvmImage.setDrawingCacheEnabled(true);
+                    Bitmap b = Bitmap.createBitmap(liveAvmImage.getDrawingCache());
+                    liveAvmImage.setDrawingCacheEnabled(false);
+                    if (b != null) saveBitmapSnapshot(b, "cam_avm_live");
+                } else if (liveTexture != null && liveTexture.isAvailable()) {
                     Bitmap b = liveTexture.getBitmap();
                     if (b != null) saveBitmapSnapshot(b, "cam_live");
                 }
@@ -1610,19 +2034,30 @@ public class MainActivity extends Activity {
                 if (!detectedCams.isEmpty()) {
                     int idx = Math.min(selectedCamIdx, detectedCams.size() - 1);
                     liveCam.openCamera(detectedCams.get(idx), liveTexture);
-                } else if (tvLiveStatus != null) {
-                    tvLiveStatus.setText("Nenhuma câmera exposta via Camera2 — use 'Abrir 360° Nativo' (chip TP2850 dedicado)");
-                    tvLiveStatus.setTextColor(AMBER);
+                } else {
+                    if (tvLiveStatus != null) {
+                        tvLiveStatus.setText("Sem Camera2 livre • tentando conexão automática AVM Bridge (com.ivicar.avm)...");
+                        tvLiveStatus.setTextColor(AMBER);
+                    }
+                    if (avmBridge != null) avmBridge.connect();
                 }
             }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) {
                 liveCam.closeCamera();
+                if (avmBridge != null) avmBridge.disconnect();
                 return true;
             }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
         });
         camBox.addView(liveTexture);
+
+        liveAvmImage = new ImageView(this);
+        liveAvmImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        liveAvmImage.setVisibility(View.GONE);
+        liveAvmImage.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        camBox.addView(liveAvmImage);
 
         if (detectedCams.isEmpty()) {
             TextView info = new TextView(this);

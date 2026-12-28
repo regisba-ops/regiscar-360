@@ -21,8 +21,9 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Probes all Android Camera2 devices exposed by the head unit (e.g. TP2850 / TP9950 / USB UVC)
- * and renders live hardware-accelerated preview on a TextureView.
+ * Probes all Android Camera2 devices exposed by the head unit (e.g. TP2850 / TP9950 2x2 GridCamera / USB UVC)
+ * and renders live hardware-accelerated preview either to a TextureView or directly to an OpenGL SurfaceTexture
+ * for real-time 60 FPS Image Stitching!
  */
 public class LiveCameraController {
 
@@ -41,13 +42,14 @@ public class LiveCameraController {
     }
 
     public interface StatusListener {
-        void onCameraStatus(String status, boolean active);
+        void onCameraStatus(String status, boolean active, boolean inUseError);
     }
 
     private final Context ctx;
     private final CameraManager manager;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
+    private Surface activeSurface;
     private HandlerThread bgThread;
     private Handler bgHandler;
     private StatusListener listener;
@@ -67,7 +69,7 @@ public class LiveCameraController {
                 CameraCharacteristics cc = manager.getCameraCharacteristics(id);
                 Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                 String faceStr = (facing == null) ? "Externa"
-                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "Traseira / AHD"
+                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "Traseira / AHD 360"
                         : (facing == CameraCharacteristics.LENS_FACING_FRONT ? "Frontal" : "Externa / USB"));
 
                 Size best = new Size(1280, 720);
@@ -78,11 +80,17 @@ public class LiveCameraController {
                     if (sizes != null && sizes.length > 0) {
                         best = sizes[0];
                         for (Size s : sizes) {
-                            if (s.getWidth() * s.getHeight() > maxW * maxH) {
+                            int px = s.getWidth() * s.getHeight();
+                            if (px > maxW * maxH) {
                                 maxW = s.getWidth();
                                 maxH = s.getHeight();
                             }
-                            if (s.getWidth() == 1280 && s.getHeight() == 720) {
+                            // Prefer 2560x1440 (K4811 2x2 720p quad-grid) or 1920x1080 or 1280x720
+                            if (s.getWidth() == 2560 && s.getHeight() == 1440) {
+                                best = s;
+                            } else if (best.getWidth() != 2560 && s.getWidth() == 1920 && s.getHeight() == 1080) {
+                                best = s;
+                            } else if (best.getWidth() != 2560 && best.getWidth() != 1920 && s.getWidth() == 1280 && s.getHeight() == 720) {
                                 best = s;
                             }
                         }
@@ -95,78 +103,88 @@ public class LiveCameraController {
         return list;
     }
 
-    @SuppressLint("MissingPermission")
     public void openCamera(final CameraInfo info, final TextureView textureView) {
+        if (textureView == null || !textureView.isAvailable()) {
+            notifyStatus("Superfície de vídeo ainda inicializando...", false, false);
+            return;
+        }
+        openCameraToSurfaceTexture(info, textureView.getSurfaceTexture());
+    }
+
+    @SuppressLint("MissingPermission")
+    public void openCameraToSurfaceTexture(final CameraInfo info, final SurfaceTexture surfaceTexture) {
         closeCamera();
-        if (manager == null || info == null || textureView == null || !textureView.isAvailable()) {
-            notifyStatus("Superfície de vídeo ainda inicializando...", false);
+        if (manager == null || info == null || surfaceTexture == null) {
+            notifyStatus("Superfície de vídeo indisponível.", false, false);
             return;
         }
         startBgThread();
-        notifyStatus("Abrindo " + info.label + "...", false);
+        notifyStatus("Abrindo " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + ")...", false, false);
         try {
             manager.openCamera(info.id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
                     cameraDevice = camera;
-                    startPreviewSession(info, textureView);
+                    startPreviewSession(info, surfaceTexture);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
                     camera.close();
                     cameraDevice = null;
-                    notifyStatus("Câmera #" + info.id + " desconectada pelo sistema.", false);
+                    notifyStatus("Câmera #" + info.id + " desconectada pelo sistema.", false, true);
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
                     camera.close();
                     cameraDevice = null;
-                    String reason = (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE)
+                    boolean inUse = (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE);
+                    String reason = inUse
                             ? "Em uso exclusivo pelo serviço 360 Panoramic (com.ivicar.avm)"
                             : ("Erro de hardware #" + error);
-                    notifyStatus("Câmera #" + info.id + ": " + reason, false);
+                    notifyStatus("Câmera #" + info.id + ": " + reason, false, inUse);
                 }
             }, bgHandler);
         } catch (SecurityException se) {
-            notifyStatus("Permissão de câmera não concedida.", false);
+            notifyStatus("Permissão de câmera não concedida.", false, false);
         } catch (CameraAccessException cae) {
-            notifyStatus("Hardware de câmera indisponível (" + cae.getReason() + ").", false);
+            boolean inUse = (cae.getReason() == CameraAccessException.CAMERA_IN_USE
+                    || cae.getReason() == CameraAccessException.MAX_CAMERAS_IN_USE);
+            notifyStatus("Hardware de câmera indisponível (" + cae.getReason() + ").", false, inUse);
         } catch (Exception e) {
-            notifyStatus("Falha ao abrir câmera: " + e.getMessage(), false);
+            notifyStatus("Falha ao abrir câmera: " + e.getMessage(), false, false);
         }
     }
 
-    private void startPreviewSession(final CameraInfo info, TextureView textureView) {
+    private void startPreviewSession(final CameraInfo info, SurfaceTexture st) {
         try {
-            SurfaceTexture st = textureView.getSurfaceTexture();
             if (st == null || cameraDevice == null) return;
             st.setDefaultBufferSize(info.bestSize.getWidth(), info.bestSize.getHeight());
-            Surface surface = new Surface(st);
+            activeSurface = new Surface(st);
             final CaptureRequest.Builder req = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            req.addTarget(surface);
+            req.addTarget(activeSurface);
 
-            cameraDevice.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+            cameraDevice.createCaptureSession(Collections.singletonList(activeSurface), new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession session) {
                     if (cameraDevice == null) return;
                     captureSession = session;
                     try {
                         session.setRepeatingRequest(req.build(), null, bgHandler);
-                        notifyStatus("● AO VIVO — " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + ")", true);
+                        notifyStatus("● AO VIVO — " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + ")", true, false);
                     } catch (Exception e) {
-                        notifyStatus("Erro ao iniciar stream: " + e.getMessage(), false);
+                        notifyStatus("Erro ao iniciar stream: " + e.getMessage(), false, false);
                     }
                 }
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession session) {
-                    notifyStatus("Falha ao configurar sessão de preview da câmera #" + info.id, false);
+                    notifyStatus("Falha ao configurar sessão de preview da câmera #" + info.id, false, false);
                 }
             }, bgHandler);
         } catch (Exception e) {
-            notifyStatus("Erro no preview: " + e.getMessage(), false);
+            notifyStatus("Erro no preview: " + e.getMessage(), false, false);
         }
     }
 
@@ -175,6 +193,8 @@ public class LiveCameraController {
         captureSession = null;
         try { if (cameraDevice != null) cameraDevice.close(); } catch (Exception ignored) {}
         cameraDevice = null;
+        try { if (activeSurface != null) activeSurface.release(); } catch (Exception ignored) {}
+        activeSurface = null;
         stopBgThread();
     }
 
@@ -197,7 +217,7 @@ public class LiveCameraController {
         }
     }
 
-    private void notifyStatus(String msg, boolean active) {
-        if (listener != null) listener.onCameraStatus(msg, active);
+    private void notifyStatus(String msg, boolean active, boolean inUse) {
+        if (listener != null) listener.onCameraStatus(msg, active, inUse);
     }
 }

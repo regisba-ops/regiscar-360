@@ -3,6 +3,7 @@ package com.regiscar.cam360;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.SurfaceTexture;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.opengl.Matrix;
@@ -39,8 +40,13 @@ public class Car3DGlView extends GLSurfaceView {
         void onViewModeChanged(int newMode);
     }
 
+    public interface SurfaceReadyListener {
+        void onOesSurfaceTextureReady(SurfaceTexture surfaceTexture);
+    }
+
     private final AvmRenderer renderer;
     private ViewInteractionListener interactionListener;
+    private SurfaceReadyListener surfaceReadyListener;
     private float lastTouchX, lastTouchY;
     private boolean draggingRight = false;
 
@@ -54,13 +60,50 @@ public class Car3DGlView extends GLSurfaceView {
         } else {
             setEGLConfigChooser(8, 8, 8, 8, 16, 0);
         }
-        renderer = new AvmRenderer(transparentBg);
+        renderer = new AvmRenderer(transparentBg, new SurfaceReadyListener() {
+            @Override public void onOesSurfaceTextureReady(final SurfaceTexture st) {
+                post(new Runnable() {
+                    @Override public void run() {
+                        if (surfaceReadyListener != null) surfaceReadyListener.onOesSurfaceTextureReady(st);
+                    }
+                });
+            }
+        });
         setRenderer(renderer);
         setRenderMode(RENDERMODE_CONTINUOUSLY);
     }
 
     public void setInteractionListener(ViewInteractionListener l) {
         this.interactionListener = l;
+    }
+
+    public void setSurfaceReadyListener(SurfaceReadyListener l) {
+        this.surfaceReadyListener = l;
+        SurfaceTexture existing = renderer.getOesSurfaceTexture();
+        if (existing != null && l != null) {
+            l.onOesSurfaceTextureReady(existing);
+        }
+    }
+
+    public SurfaceTexture getOesSurfaceTexture() {
+        return renderer.getOesSurfaceTexture();
+    }
+
+    public void setStitchFeedMode(final int mode) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.setStitchFeedMode(mode); }
+        });
+    }
+
+    public void setStitchConfig(final StitchConfig cfg) {
+        if (cfg == null) return;
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.setStitchConfig(cfg); }
+        });
+    }
+
+    public void pushAvmYuvFrame(byte[] nv21, int w, int h) {
+        renderer.pushAvmYuvFrame(nv21, w, h);
     }
 
     public void setCarProfile(final CarProfileSync.Car3DProfile profile) {
@@ -210,6 +253,8 @@ public class Car3DGlView extends GLSurfaceView {
         private int hMVP, hModel, hPos, hNorm, hColor, hCamPos, hShiny, hUnlit;
 
         private final boolean transparentBg;
+        private final SurfaceReadyListener surfaceReadyCb;
+        private final StitchBowlRenderer stitchBowl = new StitchBowlRenderer();
         private volatile boolean cameraOverlayMode = false;
         private int screenW = 1280, screenH = 720;
 
@@ -247,8 +292,25 @@ public class Car3DGlView extends GLSurfaceView {
         private final float[] modelM = new float[16];
         private final float[] mvpM = new float[16];
 
-        AvmRenderer(boolean transparentBg) {
+        AvmRenderer(boolean transparentBg, SurfaceReadyListener surfaceReadyCb) {
             this.transparentBg = transparentBg;
+            this.surfaceReadyCb = surfaceReadyCb;
+        }
+
+        SurfaceTexture getOesSurfaceTexture() {
+            return stitchBowl.getOesSurfaceTexture();
+        }
+
+        void setStitchFeedMode(int mode) {
+            stitchBowl.setFeedMode(mode);
+        }
+
+        void setStitchConfig(StitchConfig cfg) {
+            stitchBowl.setConfig(cfg);
+        }
+
+        void pushAvmYuvFrame(byte[] nv21, int w, int h) {
+            stitchBowl.updateYuvFrame(nv21, w, h);
         }
 
         void setCarProfile(CarProfileSync.Car3DProfile p) {
@@ -312,6 +374,11 @@ public class Car3DGlView extends GLSurfaceView {
             wheelCyl = createWheelCylinderMesh(20);
             cabinTrap = createRoundedCabinMesh();
 
+            stitchBowl.initGl();
+            if (surfaceReadyCb != null && stitchBowl.getOesSurfaceTexture() != null) {
+                surfaceReadyCb.onOesSurfaceTextureReady(stitchBowl.getOesSurfaceTexture());
+            }
+
             GLES20.glEnable(GLES20.GL_DEPTH_TEST);
             GLES20.glEnable(GLES20.GL_BLEND);
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
@@ -339,13 +406,14 @@ public class Car3DGlView extends GLSurfaceView {
             curDoorOpen += (targetDoorOpen - curDoorOpen) * 0.14f;
             curSteerDeg += (targetSteerDeg - curSteerDeg) * 0.16f;
 
-            if (transparentBg && cameraOverlayMode) {
+            stitchBowl.updateFrameTextures();
+
+            if (transparentBg && cameraOverlayMode && !stitchBowl.hasAnyLiveFeed()) {
                 GLES20.glClearColor(0f, 0f, 0f, 0f);
             } else {
-                GLES20.glClearColor(0.06f, 0.08f, 0.11f, 1f);
+                GLES20.glClearColor(0.05f, 0.07f, 0.10f, 1f);
             }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
-            GLES20.glUseProgram(program);
 
             int splitX = (int) (screenW * 0.34f);
             int rightW = screenW - splitX;
@@ -353,22 +421,29 @@ public class Car3DGlView extends GLSurfaceView {
             // --- VIEWPORT 1 (LEFT 34%): TOP-DOWN BIRD'S-EYE 360° VIEW ---
             GLES20.glViewport(0, 0, splitX, screenH);
             float leftAspect = (float) splitX / (float) screenH;
-            Matrix.perspectiveM(projM, 0, 36f, leftAspect, 0.5f, 40f);
+            Matrix.perspectiveM(projM, 0, 36f, leftAspect, 0.5f, 45f);
             // Car front faces -Z so it points straight UP on the left panel!
             float topEyeY = 11.2f;
             Matrix.setLookAtM(viewM, 0, 0f, topEyeY, 0.01f, 0f, 0f, 0f, 0f, 0f, -1f);
             Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0);
-            GLES20.glUniform3f(hCamPos, 0f, topEyeY, 0.01f);
 
-            drawParkingGround(true);
+            if (stitchBowl.hasStitchedBowl()) {
+                stitchBowl.drawStitchedBowl(vpM, true);
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, 0f, topEyeY, 0.01f);
+            } else {
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, 0f, topEyeY, 0.01f);
+                drawParkingGround(true);
+            }
             drawRadarAndViewCone();
             drawSteeringGuidelines(true);
             drawCar3D();
 
-            // --- VIEWPORT 2 (RIGHT 66%): MULTI-ANGLE 3D VIEW ---
+            // --- VIEWPORT 2 (RIGHT 66%): MULTI-ANGLE 3D BOWL OR SINGLE LIVE CAMERA ---
             GLES20.glViewport(splitX, 0, rightW, screenH);
             float rightAspect = (float) rightW / (float) screenH;
-            Matrix.perspectiveM(projM, 0, 44f, rightAspect, 0.3f, 60f);
+            Matrix.perspectiveM(projM, 0, 44f, rightAspect, 0.3f, 65f);
 
             double yawRad = Math.toRadians(curYaw);
             double pitchRad = Math.toRadians(curPitch);
@@ -379,13 +454,42 @@ public class Car3DGlView extends GLSurfaceView {
 
             Matrix.setLookAtM(viewM, 0, ex, ey, ez, 0f, curLookY, curLookZ, 0f, 1f, 0f);
             Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0);
-            GLES20.glUniform3f(hCamPos, ex, ey, ez);
 
-            if (!cameraOverlayMode) {
-                drawParkingGround(false);
+            boolean isSingleCamAngle = (viewMode == VIEW_FRONT || viewMode == VIEW_REAR
+                    || viewMode == VIEW_LEFT || viewMode == VIEW_RIGHT);
+
+            if (stitchBowl.getFeedMode() == StitchBowlRenderer.FEED_YUV_SINGLE) {
+                // Live AVM SharedMemory stream (Front live video) rendered full-viewport with 3D trajectory overlay
+                stitchBowl.drawSingleCameraBackdrop(0);
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, ex, ey, ez);
+                drawSteeringGuidelines(false);
+                if (!isSingleCamAngle) {
+                    drawCar3D();
+                }
+            } else if (stitchBowl.hasStitchedBowl() && isSingleCamAngle) {
+                // Full-screen fisheye-undistorted single camera view (Front/Rear/Left/Right) + 3D steering lines!
+                int dir = (viewMode == VIEW_FRONT) ? 0 : (viewMode == VIEW_REAR ? 1 : (viewMode == VIEW_LEFT ? 2 : 3));
+                stitchBowl.drawSingleCameraBackdrop(dir);
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, ex, ey, ez);
+                drawSteeringGuidelines(false);
+            } else if (stitchBowl.hasStitchedBowl()) {
+                // Full 360° 3D Curved Bowl Image Stitching wrapped around the 3D Garage car!
+                stitchBowl.drawStitchedBowl(vpM, false);
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, ex, ey, ez);
+                drawSteeringGuidelines(false);
+                drawCar3D();
+            } else {
+                GLES20.glUseProgram(program);
+                GLES20.glUniform3f(hCamPos, ex, ey, ez);
+                if (!cameraOverlayMode) {
+                    drawParkingGround(false);
+                }
+                drawSteeringGuidelines(false);
+                drawCar3D();
             }
-            drawSteeringGuidelines(false);
-            drawCar3D();
         }
 
         private void drawParkingGround(boolean topDown) {
@@ -730,6 +834,8 @@ public class Car3DGlView extends GLSurfaceView {
             GLES20.glVertexAttribPointer(hNorm, 3, GLES20.GL_FLOAT, false, 24, mesh.vbo);
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertCount);
+            GLES20.glDisableVertexAttribArray(hPos);
+            GLES20.glDisableVertexAttribArray(hNorm);
         }
 
         private static float lerpAngle(float cur, float tgt, float k) {
