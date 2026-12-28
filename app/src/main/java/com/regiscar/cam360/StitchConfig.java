@@ -18,9 +18,10 @@ public class StitchConfig {
     public static final int SRC_DEMO_2X2 = 4;     // Built-in synthetic 4-camera fisheye grid
     public static final int SRC_STUDIO = 5;       // Pure 3D studio floor
 
-    public static final int LAYOUT_AUTO = 0;      // Auto-detect: 1x4 for K4811 Camera2, 2x2 for DVR/Demo
+    public static final int LAYOUT_AUTO = 0;      // Auto-detect: 1x4 for 1280x2880, 2x2 for DVR/Demo, Single for 1-cam
     public static final int LAYOUT_1X4_VERT = 1;  // Force 1x4 Vertical Stack (K4811 native 1280x2880)
     public static final int LAYOUT_2X2_GRID = 2;  // Force 2x2 Quad Grid (USB DVR MP4)
+    public static final int LAYOUT_SINGLE = 3;    // Full uncropped single camera (no 4-way split)
 
     public int sourceMode = SRC_AUTO;
     public int layoutMode = LAYOUT_AUTO;
@@ -117,7 +118,8 @@ public class StitchConfig {
     public String getLayoutModeLabel() {
         if (layoutMode == LAYOUT_1X4_VERT) return "1×4 Vertical (K4811)";
         if (layoutMode == LAYOUT_2X2_GRID) return "2×2 Grade (DVR)";
-        return "Auto (1×4 Câm / 2×2 DVR)";
+        if (layoutMode == LAYOUT_SINGLE) return "Câmera Inteira (Sem Corte)";
+        return "Auto (Detecta 4-Câm / 1-Câm)";
     }
 
     public String getQuadPresetLabel() {

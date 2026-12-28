@@ -102,9 +102,9 @@ public class Car3DGlView extends GLSurfaceView {
         });
     }
 
-    public void setOesAuto1x4Vertical(final boolean is1x4) {
+    public void setOesAutoLayout(final int autoLayout) {
         queueEvent(new Runnable() {
-            @Override public void run() { renderer.setOesAuto1x4Vertical(is1x4); }
+            @Override public void run() { renderer.setOesAutoLayout(autoLayout); }
         });
     }
 
@@ -315,8 +315,8 @@ public class Car3DGlView extends GLSurfaceView {
             stitchBowl.setConfig(cfg);
         }
 
-        void setOesAuto1x4Vertical(boolean is1x4) {
-            stitchBowl.setOesAuto1x4Vertical(is1x4);
+        void setOesAutoLayout(int autoLayout) {
+            stitchBowl.setOesAutoLayout(autoLayout);
         }
 
         void pushAvmYuvFrame(byte[] nv21, int w, int h) {
@@ -468,8 +468,8 @@ public class Car3DGlView extends GLSurfaceView {
             boolean isSingleCamAngle = (viewMode == VIEW_FRONT || viewMode == VIEW_REAR
                     || viewMode == VIEW_LEFT || viewMode == VIEW_RIGHT);
 
-            if (stitchBowl.getFeedMode() == StitchBowlRenderer.FEED_YUV_SINGLE) {
-                // Live AVM SharedMemory stream (Front live video) rendered full-viewport with 3D trajectory overlay
+            if (stitchBowl.hasAnyLiveFeed() && !stitchBowl.hasStitchedBowl()) {
+                // Single-camera feed (AVM Bridge or 1-channel Camera #0): show full uncropped live view (never fake-sliced!)
                 stitchBowl.drawSingleCameraBackdrop(0);
                 GLES20.glUseProgram(program);
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);

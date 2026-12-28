@@ -2,6 +2,7 @@ package com.regiscar.cam360;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.ImageFormat;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -18,12 +19,14 @@ import android.view.TextureView;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 /**
- * Probes all Android Camera2 devices exposed by the head unit (especially K4811 4-channel AHD 1x4
- * vertical stack 1280x2880 / 1920x4320 from TP2850 / TP9950) and renders live hardware-accelerated
- * preview either to a TextureView or directly to an OpenGL SurfaceTexture for 60 FPS Image Stitching.
+ * Probes all Android Camera2 devices exposed by the head unit.
+ * Specifically detects the K4811 4-channel AHD 360° multiplexer (InitSetting.CAMERA_ID = 1,
+ * native 1x4 vertical stack 1280x2880 or 1920x4320 across SurfaceTexture & YUV_420_888)
+ * and sorts it FIRST ahead of single-channel Camera #0!
  */
 public class LiveCameraController {
 
@@ -32,14 +35,19 @@ public class LiveCameraController {
         public final String label;
         public final String details;
         public final Size bestSize;
+        public final Size fallbackSize;
         public final boolean isVerticalStack;
+        public final boolean isQuad2x2;
 
-        public CameraInfo(String id, String label, String details, Size bestSize, boolean isVerticalStack) {
+        public CameraInfo(String id, String label, String details, Size bestSize, Size fallbackSize,
+                          boolean isVerticalStack, boolean isQuad2x2) {
             this.id = id;
             this.label = label;
             this.details = details;
             this.bestSize = bestSize;
+            this.fallbackSize = fallbackSize;
             this.isVerticalStack = isVerticalStack;
+            this.isQuad2x2 = isQuad2x2;
         }
     }
 
@@ -71,10 +79,9 @@ public class LiveCameraController {
                 CameraCharacteristics cc = manager.getCameraCharacteristics(id);
                 Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                 String faceStr = (facing == null) ? "Externa"
-                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "AHD 360"
-                        : (facing == CameraCharacteristics.LENS_FACING_FRONT ? "Frontal" : "Externa / USB"));
+                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "Traseira"
+                        : (facing == CameraCharacteristics.LENS_FACING_FRONT ? "Frontal" : "Externa"));
 
-                Size best = new Size(1280, 720);
                 Size bestVertStack = null;
                 Size best2x2 = null;
                 Size bestStd = null;
@@ -82,54 +89,85 @@ public class LiveCameraController {
 
                 StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                 if (map != null) {
-                    Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
-                    if (sizes != null && sizes.length > 0) {
-                        best = sizes[0];
-                        for (Size s : sizes) {
-                            int w = s.getWidth(), h = s.getHeight();
-                            if (w * h > maxW * maxH) {
-                                maxW = w;
-                                maxH = h;
-                            }
-                            // Priority 1: K4811 native 1x4 vertical stack (1280x2880 or 1920x4320 or any h >= w*2)
-                            if (w == 1280 && h == 2880) {
-                                bestVertStack = s;
-                            } else if (w == 1920 && h == 4320 && bestVertStack == null) {
-                                bestVertStack = s;
-                            } else if (h >= w * 2 && bestVertStack == null) {
-                                bestVertStack = s;
-                            }
-                            // Priority 2: 2x2 quad grid (2560x1440)
-                            if (w == 2560 && h == 1440) {
-                                best2x2 = s;
-                            }
-                            // Priority 3: Standard HD (1920x1080 or 1280x720)
-                            if (w == 1920 && h == 1080) {
-                                bestStd = s;
-                            } else if (w == 1280 && h == 720 && bestStd == null) {
-                                bestStd = s;
-                            }
+                    List<Size> allSizes = new ArrayList<Size>();
+                    Size[] stSizes = map.getOutputSizes(SurfaceTexture.class);
+                    if (stSizes != null) Collections.addAll(allSizes, stSizes);
+                    Size[] yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888);
+                    if (yuvSizes != null) Collections.addAll(allSizes, yuvSizes);
+
+                    for (Size s : allSizes) {
+                        int w = s.getWidth(), h = s.getHeight();
+                        if (w * h > maxW * maxH) {
+                            maxW = w;
+                            maxH = h;
                         }
+                        // Priority 1: K4811 native 1x4 vertical stack (1280x2880 or 1920x4320 or any h >= w*2)
+                        if (w == 1280 && h == 2880) {
+                            bestVertStack = s;
+                        } else if (w == 1920 && h == 4320 && bestVertStack == null) {
+                            bestVertStack = s;
+                        } else if (h >= w * 2 && w >= 640 && bestVertStack == null) {
+                            bestVertStack = s;
+                        }
+                        // Priority 2: 2x2 quad grid (2560x1440)
+                        if (w == 2560 && h == 1440) {
+                            best2x2 = s;
+                        }
+                        // Priority 3: Standard HD (1920x1080 or 1280x720)
+                        if (w == 1920 && h == 1080) {
+                            bestStd = s;
+                        } else if (w == 1280 && h == 720 && bestStd == null) {
+                            bestStd = s;
+                        }
+                    }
+                    if (bestStd == null && stSizes != null && stSizes.length > 0) {
+                        bestStd = stSizes[0];
+                    }
+                }
+                if (bestStd == null) bestStd = new Size(1280, 720);
+
+                // Also detect K4811 FYT 360 camera property (InitSetting.CAMERA_ID = 1 sets sys.fyt.cvbs_2.height=2880)
+                boolean k4811Prop360 = false;
+                if ("1".equals(id) && bestVertStack == null) {
+                    int propH = readIntProp("sys.fyt.cvbs_2.height", 0);
+                    int propW = readIntProp("sys.fyt.cvbs_2.width", 0);
+                    if (propH >= 2000 && propW >= 640) {
+                        bestVertStack = new Size(propW, propH);
+                        k4811Prop360 = true;
                     }
                 }
 
-                boolean verticalStack = false;
-                if (bestVertStack != null) {
-                    best = bestVertStack;
-                    verticalStack = true;
-                } else if (best2x2 != null) {
-                    best = best2x2;
-                } else if (bestStd != null) {
-                    best = bestStd;
-                }
+                boolean verticalStack = (bestVertStack != null);
+                boolean quad2x2 = (!verticalStack && best2x2 != null);
+                Size chosen = verticalStack ? bestVertStack : (quad2x2 ? best2x2 : bestStd);
 
-                String fmtTag = verticalStack ? " [1×4 K4811]" : "";
-                String det = faceStr + " • " + best.getWidth() + "x" + best.getHeight() + fmtTag
+                String roleTag = verticalStack ? "360° 4-Câm 1×4" : (quad2x2 ? "360° 4-Câm 2×2" : faceStr);
+                String det = roleTag + " • " + chosen.getWidth() + "x" + chosen.getHeight()
+                        + (k4811Prop360 ? " [K4811]" : "")
                         + " (máx " + (maxW > 0 ? (maxW + "x" + maxH) : "720p") + ")";
-                list.add(new CameraInfo(id, "Câmera #" + id + " (" + faceStr + ")", det, best, verticalStack));
+                list.add(new CameraInfo(id, "Câm #" + id + " (" + roleTag + ")", det, chosen, bestStd, verticalStack, quad2x2));
             }
+
+            // Sort so the true 4-channel 360° camera (1x4 vertical stack or 2x2 quad) ALWAYS comes FIRST!
+            Collections.sort(list, new Comparator<CameraInfo>() {
+                @Override
+                public int compare(CameraInfo a, CameraInfo b) {
+                    int sa = (a.isVerticalStack ? 3 : (a.isQuad2x2 ? 2 : ("1".equals(a.id) ? 1 : 0)));
+                    int sb = (b.isVerticalStack ? 3 : (b.isQuad2x2 ? 2 : ("1".equals(b.id) ? 1 : 0)));
+                    return sb - sa;
+                }
+            });
         } catch (Exception ignored) {}
         return list;
+    }
+
+    private static int readIntProp(String key, int def) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String v = (String) sp.getMethod("get", String.class, String.class).invoke(null, key, "");
+            if (v != null && v.length() > 0) return Integer.parseInt(v.trim());
+        } catch (Throwable ignored) {}
+        return def;
     }
 
     public void openCamera(final CameraInfo info, final TextureView textureView) {
@@ -154,14 +192,14 @@ public class LiveCameraController {
                 @Override
                 public void onOpened(CameraDevice camera) {
                     cameraDevice = camera;
-                    startPreviewSession(info, surfaceTexture);
+                    startPreviewSession(info, surfaceTexture, info.bestSize, true);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
                     camera.close();
                     cameraDevice = null;
-                    notifyStatus("Câmera #" + info.id + " desconectada pelo sistema.", false, true);
+                    notifyStatus("Câm #" + info.id + " desconectada pelo sistema.", false, true);
                 }
 
                 @Override
@@ -172,7 +210,7 @@ public class LiveCameraController {
                     String reason = inUse
                             ? "Em uso exclusivo pelo serviço 360 Panoramic (com.ivicar.avm)"
                             : ("Erro de hardware #" + error);
-                    notifyStatus("Câmera #" + info.id + ": " + reason, false, inUse);
+                    notifyStatus("Câm #" + info.id + ": " + reason, false, inUse);
                 }
             }, bgHandler);
         } catch (SecurityException se) {
@@ -186,10 +224,13 @@ public class LiveCameraController {
         }
     }
 
-    private void startPreviewSession(final CameraInfo info, SurfaceTexture st) {
+    private void startPreviewSession(final CameraInfo info, final SurfaceTexture st, final Size targetSize, final boolean allowFallbackSize) {
         try {
             if (st == null || cameraDevice == null) return;
-            st.setDefaultBufferSize(info.bestSize.getWidth(), info.bestSize.getHeight());
+            if (activeSurface != null) {
+                try { activeSurface.release(); } catch (Exception ignored) {}
+            }
+            st.setDefaultBufferSize(targetSize.getWidth(), targetSize.getHeight());
             activeSurface = new Surface(st);
             final CaptureRequest.Builder req = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             req.addTarget(activeSurface);
@@ -201,8 +242,7 @@ public class LiveCameraController {
                     captureSession = session;
                     try {
                         session.setRepeatingRequest(req.build(), null, bgHandler);
-                        String modeTag = info.isVerticalStack ? " • 4 Câm 1×4" : "";
-                        notifyStatus("● AO VIVO — " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + modeTag + ")", true, false);
+                        notifyStatus("● AO VIVO — " + info.label + " (" + targetSize.getWidth() + "x" + targetSize.getHeight() + ")", true, false);
                     } catch (Exception e) {
                         notifyStatus("Erro ao iniciar stream: " + e.getMessage(), false, false);
                     }
@@ -210,7 +250,12 @@ public class LiveCameraController {
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession session) {
-                    notifyStatus("Falha ao configurar sessão de preview da câmera #" + info.id, false, false);
+                    if (allowFallbackSize && info.fallbackSize != null
+                            && (info.fallbackSize.getWidth() != targetSize.getWidth() || info.fallbackSize.getHeight() != targetSize.getHeight())) {
+                        startPreviewSession(info, st, info.fallbackSize, false);
+                    } else {
+                        notifyStatus("Falha ao configurar Câm #" + info.id + " (" + targetSize.getWidth() + "x" + targetSize.getHeight() + ")", false, false);
+                    }
                 }
             }, bgHandler);
         } catch (Exception e) {

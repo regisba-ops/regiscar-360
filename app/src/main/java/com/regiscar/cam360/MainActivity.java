@@ -97,6 +97,7 @@ public class MainActivity extends Activity {
     private TextView tv360FeedBadge;
     private String lastFeedBadgeText = "Conectando câmeras 360°...";
     private boolean lastFeedBadgeLive = false;
+    private int selected360CamIdx = 0;
     private boolean autoFallbackTriedAvm = false;
     private final Runnable avmAutoTimeoutTask = new Runnable() {
         @Override public void run() {
@@ -815,6 +816,44 @@ public class MainActivity extends Activity {
             col.addView(r);
         }
 
+        // Direct Hardware Camera2 Selector (shows ALL detected cameras with exact ID & resolution, e.g. Câm #1 1280x2880 vs Câm #0 1920x1080!)
+        final List<LiveCameraController.CameraInfo> hwCams = liveCam.enumerateCameras();
+        if (!hwCams.isEmpty()) {
+            TextView lblHw = new TextView(this);
+            lblHw.setText("CÂMERAS FÍSICAS DETECTADAS (" + hwCams.size() + ") — K4811 360° = CÂM #1");
+            lblHw.setTextColor(TXT2);
+            lblHw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            lblHw.setTypeface(null, Typeface.BOLD);
+            lblHw.setPadding(0, dp(4), 0, dp(4));
+            col.addView(lblHw);
+
+            LinearLayout camRow = new LinearLayout(this);
+            camRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+            crLp.bottomMargin = dp(4);
+            camRow.setLayoutParams(crLp);
+            for (int i = 0; i < hwCams.size(); i++) {
+                final int cIdx = i;
+                final LiveCameraController.CameraInfo ci = hwCams.get(i);
+                boolean isSel = (selected360CamIdx == cIdx && (stitchConfig.sourceMode == StitchConfig.SRC_CAMERA2 || stitchConfig.sourceMode == StitchConfig.SRC_AUTO));
+                Button bc = makeBtn("Câm #" + ci.id + " (" + ci.bestSize.getWidth() + "×" + ci.bestSize.getHeight() + ")",
+                        isSel ? GREEN : BTN, isSel ? BG : TXT1);
+                bc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+                bc.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 4));
+                bc.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        selected360CamIdx = cIdx;
+                        stitchConfig.sourceMode = StitchConfig.SRC_CAMERA2;
+                        stitchConfig.save(MainActivity.this);
+                        startStitchFeedFor360();
+                        rebuildCalibDrawer();
+                    }
+                });
+                camRow.addView(bc);
+            }
+            col.addView(camRow);
+        }
+
         // Calibration Sliders (Real-time GPU Uniforms!)
         addStitchSlider(col, "Desdistorção Fisheye (k1)", Math.round(stitchConfig.fisheyeK1 * 100), 75,
                 new SliderCb() {
@@ -882,7 +921,7 @@ public class MainActivity extends Activity {
         bLay.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
         bLay.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                stitchConfig.layoutMode = (stitchConfig.layoutMode + 1) % 3;
+                stitchConfig.layoutMode = (stitchConfig.layoutMode + 1) % 4;
                 applyStitchConfigLive();
                 rebuildCalibDrawer();
             }
@@ -1023,10 +1062,14 @@ public class MainActivity extends Activity {
     private void startCamera2StitchFeed(boolean allowFallback) {
         List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
         if (!cams.isEmpty() && stitchOesTexture != null) {
-            LiveCameraController.CameraInfo ci = cams.get(0);
-            // K4811 native Camera #0 outputs 1x4 vertical stack (1280x2880 or 4 vertical slices even if HAL scales)
-            if (car3dView != null) car3dView.setOesAuto1x4Vertical(true);
-            update360FeedBadge("Conectando Camera2 (" + ci.details + ")...", false);
+            int idx = Math.max(0, Math.min(selected360CamIdx, cams.size() - 1));
+            LiveCameraController.CameraInfo ci = cams.get(idx);
+            if (car3dView != null) {
+                int autoLay = ci.isVerticalStack ? StitchBowlRenderer.OES_LAYOUT_1X4
+                        : (ci.isQuad2x2 ? StitchBowlRenderer.OES_LAYOUT_2X2 : StitchBowlRenderer.OES_LAYOUT_SINGLE);
+                car3dView.setOesAutoLayout(autoLay);
+            }
+            update360FeedBadge("Conectando " + ci.details + "...", false);
             liveCam.openCameraToSurfaceTexture(ci, stitchOesTexture);
         } else if (allowFallback) {
             autoFallbackTriedAvm = true;
@@ -1080,7 +1123,7 @@ public class MainActivity extends Activity {
                 @Override public void onPrepared(MediaPlayer mp) {
                     mp.start();
                     if (car3dView != null) {
-                        car3dView.setOesAuto1x4Vertical(false); // USB DVR MP4 is 2x2 grid (TL=F, TR=R, BL=B, BR=L)
+                        car3dView.setOesAutoLayout(StitchBowlRenderer.OES_LAYOUT_2X2); // USB DVR MP4 is 2x2 grid (TL=F, TR=R, BL=B, BR=L)
                         car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
                     }
                 }

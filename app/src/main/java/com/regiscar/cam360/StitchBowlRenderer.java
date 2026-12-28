@@ -233,8 +233,12 @@ public class StitchBowlRenderer {
     private int bowlVertCount;
     private FloatBuffer quadVbo;
 
+    public static final int OES_LAYOUT_SINGLE = 0;
+    public static final int OES_LAYOUT_1X4 = 1;
+    public static final int OES_LAYOUT_2X2 = 2;
+
     private volatile int feedMode = FEED_NONE;
-    private volatile boolean oesAuto1x4Vertical = true;
+    private volatile int oesAutoLayout = OES_LAYOUT_SINGLE;
     private volatile StitchConfig config = new StitchConfig();
 
     public void initGl() {
@@ -290,15 +294,26 @@ public class StitchBowlRenderer {
         if (cfg != null) this.config = cfg;
     }
 
-    public void setOesAuto1x4Vertical(boolean is1x4) {
-        this.oesAuto1x4Vertical = is1x4;
+    public void setOesAutoLayout(int autoLayout) {
+        this.oesAutoLayout = autoLayout;
     }
 
-    private boolean isEffective1x4() {
-        if (feedMode == FEED_DEMO_2X2) return false;
-        if (config.layoutMode == StitchConfig.LAYOUT_1X4_VERT) return true;
-        if (config.layoutMode == StitchConfig.LAYOUT_2X2_GRID) return false;
-        return oesAuto1x4Vertical;
+    /** Returns effective layout: OES_LAYOUT_1X4, OES_LAYOUT_2X2, or OES_LAYOUT_SINGLE. */
+    public int getEffectiveLayout() {
+        if (feedMode == FEED_DEMO_2X2) return OES_LAYOUT_2X2;
+        if (feedMode == FEED_YUV_SINGLE) return OES_LAYOUT_SINGLE;
+        if (config.layoutMode == StitchConfig.LAYOUT_1X4_VERT) return OES_LAYOUT_1X4;
+        if (config.layoutMode == StitchConfig.LAYOUT_2X2_GRID) return OES_LAYOUT_2X2;
+        if (config.layoutMode == StitchConfig.LAYOUT_SINGLE) return OES_LAYOUT_SINGLE;
+        return oesAutoLayout;
+    }
+
+    public boolean hasStitchedBowl() {
+        if (feedMode == FEED_DEMO_2X2) return true;
+        if (feedMode == FEED_OES_2X2) {
+            return getEffectiveLayout() != OES_LAYOUT_SINGLE;
+        }
+        return false;
     }
 
     public void updateYuvFrame(byte[] nv21, int w, int h) {
@@ -326,10 +341,6 @@ public class StitchBowlRenderer {
         }
     }
 
-    public boolean hasStitchedBowl() {
-        return feedMode == FEED_OES_2X2 || feedMode == FEED_DEMO_2X2;
-    }
-
     public boolean hasAnyLiveFeed() {
         return feedMode != FEED_NONE;
     }
@@ -348,7 +359,7 @@ public class StitchBowlRenderer {
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSeamBlend"), config.seamBlend);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uExposure"), config.exposureGain);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uCrop"), config.cropMargin);
-        boolean use1x4 = isEffective1x4();
+        boolean use1x4 = (getEffectiveLayout() == OES_LAYOUT_1X4);
         boolean isDemo = (feedMode == FEED_DEMO_2X2);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uLayout1x4"), use1x4 ? 1f : 0f);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFlipY"), (!isDemo && config.flipVertical) ? 1f : 0f);
@@ -400,13 +411,15 @@ public class StitchBowlRenderer {
             drawFullscreenQuad(progSingleYuv);
         } else {
             boolean useOes = (feedMode == FEED_OES_2X2);
-            boolean use1x4 = isEffective1x4();
+            int effLayout = getEffectiveLayout();
+            boolean use1x4 = (effLayout == OES_LAYOUT_1X4);
+            boolean isSingle = (effLayout == OES_LAYOUT_SINGLE);
             boolean isDemo = (feedMode == FEED_DEMO_2X2);
             int prog = useOes ? progSingleOes : progSingle2d;
             GLES20.glUseProgram(prog);
             int[] qm = config.getSlotMap(use1x4, isDemo);
             int dirIdx = Math.max(0, Math.min(3, direction));
-            float qIdx = (float) qm[dirIdx];
+            float qIdx = isSingle ? -1.0f : (float) qm[dirIdx];
 
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uQuadIdx"), qIdx);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFisheyeK1"), config.fisheyeK1);
