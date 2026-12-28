@@ -1,0 +1,873 @@
+package com.regiscar.cam360;
+
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+import android.opengl.Matrix;
+import android.view.MotionEvent;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
+/**
+ * 60 FPS Dual-Viewport OpenGL ES 2.0 360° Around-View Monitor (AVM) renderer:
+ * - Left 34% viewport: Top-Down Bird's-Eye 360° view of the selected Garage car + parking stall markings + radar zones
+ * - Right 66% viewport: Multi-Angle 3D view (Front, Rear, Left, Right, Narrow Curb, Free 360° Touch Orbit)
+ * Supports dynamic Garage body silhouettes (Hatch, SUV, Sedan, Pickup, Coupé), metallic paint colors,
+ * animated articulated doors, transparent chassis X-ray mode, steering trajectory arcs, and optional live camera transparency.
+ */
+public class Car3DGlView extends GLSurfaceView {
+
+    public static final int VIEW_FRONT = 0;
+    public static final int VIEW_REAR = 1;
+    public static final int VIEW_LEFT = 2;
+    public static final int VIEW_RIGHT = 3;
+    public static final int VIEW_3D_FRONT = 4;
+    public static final int VIEW_3D_REAR = 5;
+    public static final int VIEW_DUAL_CURB = 6;
+    public static final int VIEW_ORBIT_AUTO = 7;
+
+    public interface ViewInteractionListener {
+        void onViewModeChanged(int newMode);
+    }
+
+    private final AvmRenderer renderer;
+    private ViewInteractionListener interactionListener;
+    private float lastTouchX, lastTouchY;
+    private boolean draggingRight = false;
+
+    public Car3DGlView(Context context, boolean transparentBg) {
+        super(context);
+        setEGLContextClientVersion(2);
+        if (transparentBg) {
+            setEGLConfigChooser(8, 8, 8, 8, 16, 0);
+            getHolder().setFormat(PixelFormat.TRANSLUCENT);
+            setZOrderMediaOverlay(true);
+        } else {
+            setEGLConfigChooser(8, 8, 8, 8, 16, 0);
+        }
+        renderer = new AvmRenderer(transparentBg);
+        setRenderer(renderer);
+        setRenderMode(RENDERMODE_CONTINUOUSLY);
+    }
+
+    public void setInteractionListener(ViewInteractionListener l) {
+        this.interactionListener = l;
+    }
+
+    public void setCarProfile(final CarProfileSync.Car3DProfile profile) {
+        if (profile == null) return;
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.setCarProfile(profile); }
+        });
+    }
+
+    public void setViewMode(final int mode) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.setViewMode(mode); }
+        });
+    }
+
+    public void setDoorsOpen(final boolean open) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.targetDoorOpen = open ? 1f : 0f; }
+        });
+    }
+
+    public void setTransparentChassis(final boolean transparent) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.transparentChassis = transparent; }
+        });
+    }
+
+    public void setSteerAngleDeg(final float deg) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.targetSteerDeg = Math.max(-32f, Math.min(32f, deg)); }
+        });
+    }
+
+    public void setCameraOverlayMode(final boolean overlayOnly) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.cameraOverlayMode = overlayOnly; }
+        });
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return true;
+        int splitX = (int) (w * 0.34f);
+
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                lastTouchX = e.getX();
+                lastTouchY = e.getY();
+                if (e.getX() < splitX) {
+                    draggingRight = false;
+                    // Interactive quadrant tap on Top-Down Bird's-Eye panel!
+                    float nx = (e.getX() / (float) splitX) - 0.5f;
+                    float ny = (e.getY() / (float) h) - 0.5f;
+                    final int newMode;
+                    if (Math.abs(nx) < 0.17f && Math.abs(ny) < 0.18f) {
+                        newMode = VIEW_ORBIT_AUTO;
+                    } else if (Math.abs(ny) >= Math.abs(nx)) {
+                        newMode = (ny < 0) ? VIEW_FRONT : VIEW_REAR;
+                    } else {
+                        newMode = (nx < 0) ? VIEW_LEFT : VIEW_RIGHT;
+                    }
+                    setViewMode(newMode);
+                    if (interactionListener != null) {
+                        post(new Runnable() {
+                            @Override public void run() { interactionListener.onViewModeChanged(newMode); }
+                        });
+                    }
+                } else {
+                    draggingRight = true;
+                }
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                if (draggingRight) {
+                    final float dx = e.getX() - lastTouchX;
+                    final float dy = e.getY() - lastTouchY;
+                    lastTouchX = e.getX();
+                    lastTouchY = e.getY();
+                    queueEvent(new Runnable() {
+                        @Override public void run() { renderer.orbitBy(dx, dy); }
+                    });
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                draggingRight = false;
+                return true;
+        }
+        return super.onTouchEvent(e);
+    }
+
+    // =========================================================================
+    // OPENGL ES 2.0 DUAL-VIEWPORT RENDERER
+    // =========================================================================
+    private static class AvmRenderer implements Renderer {
+        private static final String VERT_SHADER =
+                "uniform mat4 uMVP;\n" +
+                "uniform mat4 uModel;\n" +
+                "attribute vec3 aPos;\n" +
+                "attribute vec3 aNorm;\n" +
+                "varying vec3 vNorm;\n" +
+                "varying vec3 vWorldPos;\n" +
+                "void main() {\n" +
+                "  vec4 wp = uModel * vec4(aPos, 1.0);\n" +
+                "  vWorldPos = wp.xyz;\n" +
+                "  vNorm = normalize(mat3(uModel) * aNorm);\n" +
+                "  gl_Position = uMVP * vec4(aPos, 1.0);\n" +
+                "}\n";
+
+        private static final String FRAG_SHADER =
+                "precision mediump float;\n" +
+                "uniform vec4 uColor;\n" +
+                "uniform vec3 uCamPos;\n" +
+                "uniform float uShiny;\n" +
+                "uniform float uUnlit;\n" +
+                "varying vec3 vNorm;\n" +
+                "varying vec3 vWorldPos;\n" +
+                "void main() {\n" +
+                "  if (uUnlit > 0.5) {\n" +
+                "    gl_FragColor = uColor;\n" +
+                "    return;\n" +
+                "  }\n" +
+                "  vec3 N = normalize(vNorm);\n" +
+                "  vec3 L1 = normalize(vec3(5.5, 6.8, 4.2));\n" +
+                "  vec3 L2 = normalize(vec3(-5.0, 3.5, -4.5));\n" +
+                "  vec3 V = normalize(uCamPos - vWorldPos);\n" +
+                "  float diff1 = max(dot(N, L1), 0.0);\n" +
+                "  float diff2 = max(dot(N, L2), 0.0) * 0.28;\n" +
+                "  vec3 H = normalize(L1 + V);\n" +
+                "  float spec = pow(max(dot(N, H), 0.0), 42.0) * uShiny * 0.55;\n" +
+                "  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.22 * uShiny;\n" +
+                "  float hemi = 0.24 + 0.14 * max(N.y, 0.0);\n" +
+                "  vec3 col = uColor.rgb * (hemi + diff1 * 0.54 + diff2) + vec3(0.95, 0.98, 1.0) * (spec + rim);\n" +
+                "  gl_FragColor = vec4(clamp(col, 0.0, 1.0), uColor.a);\n" +
+                "}\n";
+
+        private int program;
+        private int hMVP, hModel, hPos, hNorm, hColor, hCamPos, hShiny, hUnlit;
+
+        private final boolean transparentBg;
+        private volatile boolean cameraOverlayMode = false;
+        private int screenW = 1280, screenH = 720;
+
+        // Car visual state
+        private int bodyType = CarProfileSync.BODY_HATCH;
+        private float paintR = 0.74f, paintG = 0.78f, paintB = 0.83f;
+        private volatile boolean transparentChassis = false;
+        private volatile float targetDoorOpen = 0f;
+        private float curDoorOpen = 0f;
+        private volatile float targetSteerDeg = 0f;
+        private float curSteerDeg = 0f;
+
+        // Camera interpolation state
+        private int viewMode = VIEW_3D_FRONT;
+        private float targetYaw = 158f, curYaw = 158f;     // degrees (0 = rear, 180 = front)
+        private float targetPitch = 20f, curPitch = 20f;   // degrees above horizon
+        private float targetDist = 5.4f, curDist = 5.4f;
+        private float targetLookZ = 0.1f, curLookZ = 0.1f;
+        private float targetLookY = 0.55f, curLookY = 0.55f;
+        private boolean autoOrbit = false;
+        private float pulseTime = 0f;
+
+        // Reusable geometry meshes
+        private Mesh unitBox;
+        private Mesh roundedBody;
+        private Mesh wheelCyl;
+        private Mesh cabinTrap;
+
+        // Scratch matrices
+        private final float[] projM = new float[16];
+        private final float[] viewM = new float[16];
+        private final float[] vpM = new float[16];
+        private final float[] modelM = new float[16];
+        private final float[] mvpM = new float[16];
+
+        AvmRenderer(boolean transparentBg) {
+            this.transparentBg = transparentBg;
+        }
+
+        void setCarProfile(CarProfileSync.Car3DProfile p) {
+            this.bodyType = p.bodyType;
+            this.paintR = Color.red(p.paintColor) / 255f;
+            this.paintG = Color.green(p.paintColor) / 255f;
+            this.paintB = Color.blue(p.paintColor) / 255f;
+        }
+
+        void setViewMode(int mode) {
+            this.viewMode = mode;
+            this.autoOrbit = (mode == VIEW_ORBIT_AUTO);
+            switch (mode) {
+                case VIEW_FRONT:
+                    targetYaw = 180f; targetPitch = 15f; targetDist = 4.6f; targetLookZ = 0.35f; targetLookY = 0.58f;
+                    break;
+                case VIEW_REAR:
+                    targetYaw = 0f; targetPitch = 16f; targetDist = 4.7f; targetLookZ = -0.35f; targetLookY = 0.58f;
+                    break;
+                case VIEW_LEFT:
+                    targetYaw = 270f; targetPitch = 17f; targetDist = 5.3f; targetLookZ = 0f; targetLookY = 0.52f;
+                    break;
+                case VIEW_RIGHT:
+                    targetYaw = 90f; targetPitch = 17f; targetDist = 5.3f; targetLookZ = 0f; targetLookY = 0.52f;
+                    break;
+                case VIEW_3D_FRONT:
+                    targetYaw = 152f; targetPitch = 19f; targetDist = 5.2f; targetLookZ = 0.15f; targetLookY = 0.55f;
+                    break;
+                case VIEW_3D_REAR:
+                    targetYaw = 32f; targetPitch = 21f; targetDist = 5.3f; targetLookZ = -0.15f; targetLookY = 0.55f;
+                    break;
+                case VIEW_DUAL_CURB:
+                    targetYaw = 180f; targetPitch = 52f; targetDist = 5.6f; targetLookZ = 0.25f; targetLookY = 0.2f;
+                    break;
+                case VIEW_ORBIT_AUTO:
+                    targetPitch = 23f; targetDist = 5.6f; targetLookZ = 0f; targetLookY = 0.55f;
+                    break;
+            }
+        }
+
+        void orbitBy(float dx, float dy) {
+            autoOrbit = false;
+            targetYaw -= dx * 0.42f;
+            targetPitch = Math.max(8f, Math.min(72f, targetPitch + dy * 0.30f));
+        }
+
+        @Override
+        public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+            program = buildProgram(VERT_SHADER, FRAG_SHADER);
+            hMVP = GLES20.glGetUniformLocation(program, "uMVP");
+            hModel = GLES20.glGetUniformLocation(program, "uModel");
+            hColor = GLES20.glGetUniformLocation(program, "uColor");
+            hCamPos = GLES20.glGetUniformLocation(program, "uCamPos");
+            hShiny = GLES20.glGetUniformLocation(program, "uShiny");
+            hUnlit = GLES20.glGetUniformLocation(program, "uUnlit");
+            hPos = GLES20.glGetAttribLocation(program, "aPos");
+            hNorm = GLES20.glGetAttribLocation(program, "aNorm");
+
+            unitBox = createBoxMesh();
+            roundedBody = createRoundedCarBodyMesh();
+            wheelCyl = createWheelCylinderMesh(20);
+            cabinTrap = createRoundedCabinMesh();
+
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        }
+
+        @Override
+        public void onSurfaceChanged(GL10 gl, int width, int height) {
+            screenW = Math.max(1, width);
+            screenH = Math.max(1, height);
+        }
+
+        @Override
+        public void onDrawFrame(GL10 gl) {
+            pulseTime += 0.035f;
+            if (autoOrbit) {
+                targetYaw += 0.55f;
+            }
+            // Smooth camera & animation interpolation
+            curYaw = lerpAngle(curYaw, targetYaw, 0.12f);
+            curPitch += (targetPitch - curPitch) * 0.12f;
+            curDist += (targetDist - curDist) * 0.12f;
+            curLookZ += (targetLookZ - curLookZ) * 0.12f;
+            curLookY += (targetLookY - curLookY) * 0.12f;
+            curDoorOpen += (targetDoorOpen - curDoorOpen) * 0.14f;
+            curSteerDeg += (targetSteerDeg - curSteerDeg) * 0.16f;
+
+            if (transparentBg && cameraOverlayMode) {
+                GLES20.glClearColor(0f, 0f, 0f, 0f);
+            } else {
+                GLES20.glClearColor(0.06f, 0.08f, 0.11f, 1f);
+            }
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+            GLES20.glUseProgram(program);
+
+            int splitX = (int) (screenW * 0.34f);
+            int rightW = screenW - splitX;
+
+            // --- VIEWPORT 1 (LEFT 34%): TOP-DOWN BIRD'S-EYE 360° VIEW ---
+            GLES20.glViewport(0, 0, splitX, screenH);
+            float leftAspect = (float) splitX / (float) screenH;
+            Matrix.perspectiveM(projM, 0, 36f, leftAspect, 0.5f, 40f);
+            // Car front faces -Z so it points straight UP on the left panel!
+            float topEyeY = 11.2f;
+            Matrix.setLookAtM(viewM, 0, 0f, topEyeY, 0.01f, 0f, 0f, 0f, 0f, 0f, -1f);
+            Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0);
+            GLES20.glUniform3f(hCamPos, 0f, topEyeY, 0.01f);
+
+            drawParkingGround(true);
+            drawRadarAndViewCone();
+            drawSteeringGuidelines(true);
+            drawCar3D();
+
+            // --- VIEWPORT 2 (RIGHT 66%): MULTI-ANGLE 3D VIEW ---
+            GLES20.glViewport(splitX, 0, rightW, screenH);
+            float rightAspect = (float) rightW / (float) screenH;
+            Matrix.perspectiveM(projM, 0, 44f, rightAspect, 0.3f, 60f);
+
+            double yawRad = Math.toRadians(curYaw);
+            double pitchRad = Math.toRadians(curPitch);
+            float horiz = (float) (curDist * Math.cos(pitchRad));
+            float ex = (float) (horiz * Math.sin(yawRad));
+            float ez = (float) (horiz * Math.cos(yawRad));
+            float ey = curLookY + (float) (curDist * Math.sin(pitchRad));
+
+            Matrix.setLookAtM(viewM, 0, ex, ey, ez, 0f, curLookY, curLookZ, 0f, 1f, 0f);
+            Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0);
+            GLES20.glUniform3f(hCamPos, ex, ey, ez);
+
+            if (!cameraOverlayMode) {
+                drawParkingGround(false);
+            }
+            drawSteeringGuidelines(false);
+            drawCar3D();
+        }
+
+        private void drawParkingGround(boolean topDown) {
+            // Road/asphalt base slab
+            drawPart(unitBox, 0f, -0.06f, 0f, 24f, 0.10f, 34f, 0f, 0f, 0f,
+                    0.20f, 0.22f, 0.25f, 1f, 0.12f, false);
+
+            // Slightly lighter concrete parking bay under the car
+            drawPart(unitBox, 0f, -0.008f, 0f, 2.75f, 0.01f, 6.2f, 0f, 0f, 0f,
+                    0.27f, 0.29f, 0.32f, 1f, 0.08f, false);
+
+            // Crisp white parking stall lines (left & right of car)
+            drawPart(unitBox, -1.42f, 0.002f, 0f, 0.10f, 0.008f, 6.8f, 0f, 0f, 0f,
+                    0.92f, 0.94f, 0.96f, 0.92f, 0f, true);
+            drawPart(unitBox, 1.42f, 0.002f, 0f, 0.10f, 0.008f, 6.8f, 0f, 0f, 0f,
+                    0.92f, 0.94f, 0.96f, 0.92f, 0f, true);
+
+            // Yellow cross-hatched safety/no-parking zone on the right side (inspired by OEM 360 reference!)
+            drawPart(unitBox, 1.52f, 0.003f, 0f, 0.08f, 0.008f, 7.6f, 0f, 0f, 0f,
+                    0.94f, 0.78f, 0.20f, 0.88f, 0f, true);
+            drawPart(unitBox, 2.75f, 0.003f, 0f, 0.08f, 0.008f, 7.6f, 0f, 0f, 0f,
+                    0.94f, 0.78f, 0.20f, 0.88f, 0f, true);
+            for (int i = -4; i <= 4; i++) {
+                float zc = i * 0.90f;
+                drawPart(unitBox, 2.13f, 0.003f, zc, 1.65f, 0.008f, 0.075f, 0f, 38f, 0f,
+                        0.94f, 0.78f, 0.20f, 0.78f, 0f, true);
+                drawPart(unitBox, 2.13f, 0.003f, zc, 1.65f, 0.008f, 0.075f, 0f, -38f, 0f,
+                        0.94f, 0.78f, 0.20f, 0.78f, 0f, true);
+            }
+
+            // Left lane dashed road line
+            for (int i = -4; i <= 4; i++) {
+                drawPart(unitBox, -2.55f, 0.003f, i * 1.35f, 0.09f, 0.008f, 0.65f, 0f, 0f, 0f,
+                        0.85f, 0.88f, 0.92f, 0.75f, 0f, true);
+            }
+
+            if (!topDown) {
+                // Distant subtle curb & studio horizon band for depth
+                drawPart(unitBox, -4.5f, 0.12f, 0f, 0.25f, 0.24f, 28f, 0f, 0f, 0f,
+                        0.32f, 0.34f, 0.38f, 1f, 0.05f, false);
+                drawPart(unitBox, 4.8f, 0.12f, 0f, 0.25f, 0.24f, 28f, 0f, 0f, 0f,
+                        0.32f, 0.34f, 0.38f, 1f, 0.05f, false);
+            }
+        }
+
+        private void drawRadarAndViewCone() {
+            // Subtle glowing cyan highlight on the side of the car currently selected for the right camera
+            float glow = 0.22f + 0.08f * (float) Math.sin(pulseTime * 2.0);
+            if (viewMode == VIEW_FRONT || viewMode == VIEW_3D_FRONT || viewMode == VIEW_DUAL_CURB) {
+                drawPart(unitBox, 0f, 0.006f, -2.65f, 1.9f, 0.006f, 1.3f, 0f, 0f, 0f,
+                        0.0f, 0.83f, 1.0f, glow, 0f, true);
+            } else if (viewMode == VIEW_REAR || viewMode == VIEW_3D_REAR) {
+                drawPart(unitBox, 0f, 0.006f, 2.65f, 1.9f, 0.006f, 1.3f, 0f, 0f, 0f,
+                        1.0f, 0.35f, 0.30f, glow, 0f, true);
+            } else if (viewMode == VIEW_LEFT) {
+                drawPart(unitBox, -1.65f, 0.006f, 0f, 1.15f, 0.006f, 3.6f, 0f, 0f, 0f,
+                        0.0f, 0.83f, 1.0f, glow, 0f, true);
+            } else if (viewMode == VIEW_RIGHT) {
+                drawPart(unitBox, 1.65f, 0.006f, 0f, 1.15f, 0.006f, 3.6f, 0f, 0f, 0f,
+                        0.0f, 0.83f, 1.0f, glow, 0f, true);
+            }
+
+            // Ultrasonic bumper proximity arcs (front & rear)
+            drawPart(unitBox, 0f, 0.009f, -2.25f, 1.25f, 0.006f, 0.06f, 0f, 0f, 0f,
+                    0.18f, 0.90f, 0.62f, 0.75f, 0f, true);
+            drawPart(unitBox, 0f, 0.009f, 2.25f, 1.25f, 0.006f, 0.06f, 0f, 0f, 0f,
+                    1.0f, 0.62f, 0.18f, 0.75f, 0f, true);
+        }
+
+        private void drawSteeringGuidelines(boolean topDown) {
+            // Draw dynamic curved trajectory rails (front when viewing front/3D-front, rear when viewing rear)
+            boolean showFront = (viewMode == VIEW_FRONT || viewMode == VIEW_3D_FRONT || viewMode == VIEW_DUAL_CURB || topDown);
+            boolean showRear = (viewMode == VIEW_REAR || viewMode == VIEW_3D_REAR || topDown);
+            float bend = (curSteerDeg / 32f) * 0.85f;
+
+            if (showFront) {
+                drawTrajectoryRail(-0.82f, -2.05f, -1f, bend);
+                drawTrajectoryRail(0.82f, -2.05f, -1f, bend);
+            }
+            if (showRear) {
+                drawTrajectoryRail(-0.82f, 2.05f, 1f, bend);
+                drawTrajectoryRail(0.82f, 2.05f, 1f, bend);
+            }
+        }
+
+        private void drawTrajectoryRail(float startX, float startZ, float dirZ, float bend) {
+            int segs = 6;
+            for (int i = 0; i < segs; i++) {
+                float t = (i + 0.5f) / segs;
+                float x = startX + bend * t * t;
+                float z = startZ + dirZ * (t * 2.1f);
+                float yaw = (float) Math.toDegrees(Math.atan2(2f * bend * t, dirZ * 2.1f));
+                float r = (i < 2) ? 0.96f : (i < 4 ? 0.98f : 0.18f);
+                float g = (i < 2) ? 0.25f : (i < 4 ? 0.76f : 0.88f);
+                float b = (i < 2) ? 0.25f : (i < 4 ? 0.12f : 0.56f);
+                drawPart(unitBox, x, 0.011f, z, 0.065f, 0.008f, 0.30f, 0f, yaw, 0f, r, g, b, 0.88f, 0f, true);
+            }
+        }
+
+        private void drawCar3D() {
+            // Body proportions customized per Garage bodyType!
+            float carLen = 3.70f;
+            float carW = 1.64f;
+            float rideH = 0.26f;
+            float bodyH = 0.52f;
+            float cabH = 0.54f;
+            float cabLen = 1.85f;
+            float cabZ = 0.22f; // +Z is rear, -Z is front
+            float wheelR = 0.31f;
+
+            if (bodyType == CarProfileSync.BODY_SUV) {
+                carLen = 3.88f; carW = 1.72f; rideH = 0.34f; bodyH = 0.58f; cabH = 0.58f; cabLen = 2.05f; cabZ = 0.28f; wheelR = 0.35f;
+            } else if (bodyType == CarProfileSync.BODY_SEDAN) {
+                carLen = 4.02f; carW = 1.66f; rideH = 0.24f; bodyH = 0.48f; cabH = 0.49f; cabLen = 1.72f; cabZ = 0.05f; wheelR = 0.31f;
+            } else if (bodyType == CarProfileSync.BODY_PICKUP) {
+                carLen = 4.22f; carW = 1.74f; rideH = 0.36f; bodyH = 0.58f; cabH = 0.58f; cabLen = 1.42f; cabZ = -0.25f; wheelR = 0.36f;
+            } else if (bodyType == CarProfileSync.BODY_COUPE) {
+                carLen = 3.92f; carW = 1.76f; rideH = 0.19f; bodyH = 0.44f; cabH = 0.42f; cabLen = 1.52f; cabZ = 0.15f; wheelR = 0.32f;
+            }
+
+            float bodyAlpha = transparentChassis ? 0.36f : 1.0f;
+            float bodyCenterY = rideH + bodyH * 0.5f;
+            float bodyTopY = rideH + bodyH;
+            float halfL = carLen * 0.5f;
+            float halfW = carW * 0.5f;
+
+            // 1. Soft dark ground contact shadow under car
+            drawPart(unitBox, 0f, 0.008f, 0f, carW + 0.18f, 0.01f, carLen + 0.18f, 0f, 0f, 0f,
+                    0.02f, 0.03f, 0.05f, transparentChassis ? 0.22f : 0.72f, 0f, true);
+
+            // 2. Wheels (4x 3D cylindrical tires + silver metallic alloy rims, front steered!)
+            float wheelX = halfW - 0.06f;
+            float frontAxleZ = -halfL * 0.62f;
+            float rearAxleZ = halfL * 0.62f;
+            drawWheel(-wheelX, wheelR, frontAxleZ, wheelR, curSteerDeg);
+            drawWheel(wheelX, wheelR, frontAxleZ, wheelR, curSteerDeg);
+            drawWheel(-wheelX, wheelR, rearAxleZ, wheelR, 0f);
+            drawWheel(wheelX, wheelR, rearAxleZ, wheelR, 0f);
+
+            // 3. Dark matte lower chassis / bumper cladding & wheel skirts
+            drawPart(unitBox, 0f, rideH + 0.07f, 0f, carW * 0.96f, 0.15f, carLen * 0.98f, 0f, 0f, 0f,
+                    0.10f, 0.11f, 0.13f, bodyAlpha, 0.20f, false);
+
+            // 4. Main sculpted rounded metallic painted lower body
+            if (bodyType == CarProfileSync.BODY_PICKUP) {
+                // Front + cab lower body (sculpted)
+                drawPart(roundedBody, 0f, bodyCenterY + 0.04f, -0.45f, carW, bodyH - 0.04f, carLen * 0.72f, 0f, 0f, 0f,
+                        paintR, paintG, paintB, bodyAlpha, 0.95f, false);
+                // Pickup bed left/right walls + tailgate + recessed dark bed liner
+                float bedZ = 1.25f;
+                float bedLen = 1.62f;
+                drawPart(unitBox, -halfW + 0.09f, bodyCenterY + 0.05f, bedZ, 0.18f, bodyH - 0.04f, bedLen, 0f, 0f, 0f,
+                        paintR, paintG, paintB, bodyAlpha, 0.85f, false);
+                drawPart(unitBox, halfW - 0.09f, bodyCenterY + 0.05f, bedZ, 0.18f, bodyH - 0.04f, bedLen, 0f, 0f, 0f,
+                        paintR, paintG, paintB, bodyAlpha, 0.85f, false);
+                drawPart(unitBox, 0f, bodyCenterY + 0.05f, halfL - 0.08f, carW * 0.96f, bodyH - 0.04f, 0.16f, 0f, 0f, 0f,
+                        paintR, paintG, paintB, bodyAlpha, 0.85f, false);
+                // Dark cargo bed floor
+                drawPart(unitBox, 0f, rideH + 0.16f, bedZ, carW - 0.34f, 0.08f, bedLen - 0.15f, 0f, 0f, 0f,
+                        0.12f, 0.13f, 0.15f, bodyAlpha, 0.15f, false);
+                // Sport roll bar (santantonio)
+                drawPart(unitBox, 0f, bodyTopY + 0.24f, 0.56f, carW * 0.84f, 0.07f, 0.08f, 0f, 0f, 0f,
+                        0.16f, 0.18f, 0.22f, bodyAlpha, 0.6f, false);
+                drawPart(unitBox, -halfW + 0.16f, bodyTopY + 0.12f, 0.56f, 0.07f, 0.26f, 0.08f, 0f, 0f, 0f,
+                        0.16f, 0.18f, 0.22f, bodyAlpha, 0.6f, false);
+                drawPart(unitBox, halfW - 0.16f, bodyTopY + 0.12f, 0.56f, 0.07f, 0.26f, 0.08f, 0f, 0f, 0f,
+                        0.16f, 0.18f, 0.22f, bodyAlpha, 0.6f, false);
+            } else {
+                drawPart(roundedBody, 0f, bodyCenterY + 0.04f, 0f, carW, bodyH - 0.02f, carLen, 0f, 0f, 0f,
+                        paintR, paintG, paintB, bodyAlpha, 0.98f, false);
+            }
+
+            // 5. Sculpted gently sloped hood / front nose
+            drawPart(roundedBody, 0f, bodyTopY - 0.02f, -halfL + 0.62f, carW * 0.86f, 0.10f, 1.02f, 5f, 0f, 0f,
+                    paintR, paintG, paintB, bodyAlpha, 1.0f, false);
+
+            // 6. Greenhouse cabin (rounded aerodynamic dome with glossy dark tinted glass + painted roof)
+            float cabY = bodyTopY + cabH * 0.48f - 0.02f;
+            // Tinted glass core
+            drawPart(cabinTrap, 0f, cabY, cabZ, carW * 0.90f, cabH, cabLen, 0f, 0f, 0f,
+                    0.06f, 0.08f, 0.12f, transparentChassis ? 0.30f : 0.96f, 1.25f, false);
+            // Painted rounded roof cap
+            drawPart(roundedBody, 0f, bodyTopY + cabH - 0.04f, cabZ, carW * 0.72f, 0.07f, cabLen * 0.65f, 0f, 0f, 0f,
+                    paintR, paintG, paintB, bodyAlpha, 0.96f, false);
+            // Glossy black panoramic sunroof inset (super sleek in top-down view!)
+            drawPart(roundedBody, 0f, bodyTopY + cabH + 0.002f, cabZ + 0.02f, carW * 0.50f, 0.025f, cabLen * 0.44f, 0f, 0f, 0f,
+                    0.04f, 0.05f, 0.08f, bodyAlpha, 1.25f, false);
+
+            // SUV roof rails / Coupé rear spoiler
+            if (bodyType == CarProfileSync.BODY_SUV) {
+                drawPart(unitBox, -carW * 0.33f, bodyTopY + cabH + 0.03f, cabZ, 0.05f, 0.05f, cabLen * 0.62f, 0f, 0f, 0f,
+                        0.72f, 0.76f, 0.80f, bodyAlpha, 0.9f, false);
+                drawPart(unitBox, carW * 0.33f, bodyTopY + cabH + 0.03f, cabZ, 0.05f, 0.05f, cabLen * 0.62f, 0f, 0f, 0f,
+                        0.72f, 0.76f, 0.80f, bodyAlpha, 0.9f, false);
+            } else if (bodyType == CarProfileSync.BODY_COUPE) {
+                drawPart(unitBox, 0f, bodyTopY + 0.16f, halfL - 0.18f, carW * 0.92f, 0.04f, 0.22f, -8f, 0f, 0f,
+                        0.10f, 0.11f, 0.13f, bodyAlpha, 0.8f, false);
+            }
+
+            // 7. Articulated Openable Front Doors (Left Driver Door + Right Passenger Door!)
+            float openDeg = curDoorOpen * 54f;
+            if (openDeg > 0.5f) {
+                drawArticulatedDoor(-halfW, bodyCenterY + 0.06f, cabZ - 0.55f, 0.92f, bodyH * 0.86f, -openDeg, bodyAlpha);
+                drawArticulatedDoor(halfW, bodyCenterY + 0.06f, cabZ - 0.55f, 0.92f, bodyH * 0.86f, openDeg, bodyAlpha);
+            }
+
+            // 8. Side mirrors
+            drawPart(unitBox, -(halfW + 0.10f), bodyTopY + 0.08f, cabZ - cabLen * 0.36f, 0.18f, 0.11f, 0.12f, 0f, 12f, 0f,
+                    paintR, paintG, paintB, bodyAlpha, 0.9f, false);
+            drawPart(unitBox, (halfW + 0.10f), bodyTopY + 0.08f, cabZ - cabLen * 0.36f, 0.18f, 0.11f, 0.12f, 0f, -12f, 0f,
+                    paintR, paintG, paintB, bodyAlpha, 0.9f, false);
+
+            // 9. Front Grille (dark mesh + metallic surround), White LED Headlights & Front Plate
+            float frontZ = -halfL - 0.01f;
+            drawPart(unitBox, 0f, bodyCenterY + 0.04f, frontZ, carW * 0.52f, bodyH * 0.44f, 0.05f, 0f, 0f, 0f,
+                    0.12f, 0.13f, 0.16f, bodyAlpha, 0.5f, false);
+            // Chrome grille slats
+            drawPart(unitBox, 0f, bodyCenterY + 0.09f, frontZ - 0.015f, carW * 0.48f, 0.03f, 0.03f, 0f, 0f, 0f,
+                    0.82f, 0.86f, 0.90f, bodyAlpha, 1.1f, false);
+            drawPart(unitBox, 0f, bodyCenterY - 0.01f, frontZ - 0.015f, carW * 0.48f, 0.03f, 0.03f, 0f, 0f, 0f,
+                    0.82f, 0.86f, 0.90f, bodyAlpha, 1.1f, false);
+            // Glowing White LED Headlights
+            drawPart(unitBox, -halfW * 0.68f, bodyCenterY + 0.11f, frontZ - 0.01f, carW * 0.25f, 0.12f, 0.06f, 0f, 0f, 0f,
+                    0.96f, 0.98f, 1.0f, 1f, 0f, true);
+            drawPart(unitBox, halfW * 0.68f, bodyCenterY + 0.11f, frontZ - 0.01f, carW * 0.25f, 0.12f, 0.06f, 0f, 0f, 0f,
+                    0.96f, 0.98f, 1.0f, 1f, 0f, true);
+            // Front license plate (Mercosul white + blue top strip)
+            drawPart(unitBox, 0f, rideH + 0.16f, frontZ - 0.02f, 0.44f, 0.13f, 0.02f, 0f, 0f, 0f,
+                    0.96f, 0.97f, 0.99f, bodyAlpha, 0.2f, true);
+            drawPart(unitBox, 0f, rideH + 0.21f, frontZ - 0.025f, 0.44f, 0.035f, 0.02f, 0f, 0f, 0f,
+                    0.02f, 0.22f, 0.66f, bodyAlpha, 0.2f, true);
+
+            // 10. Rear Glowing Red LED Taillights + Rear Plate
+            float rearZ = halfL + 0.01f;
+            drawPart(unitBox, -halfW * 0.66f, bodyCenterY + 0.12f, rearZ + 0.01f, carW * 0.28f, 0.13f, 0.06f, 0f, 0f, 0f,
+                    0.96f, 0.10f, 0.12f, 1f, 0f, true);
+            drawPart(unitBox, halfW * 0.66f, bodyCenterY + 0.12f, rearZ + 0.01f, carW * 0.28f, 0.13f, 0.06f, 0f, 0f, 0f,
+                    0.96f, 0.10f, 0.12f, 1f, 0f, true);
+            // Connected LED center strip on modern SUVs & Coupés
+            if (bodyType == CarProfileSync.BODY_SUV || bodyType == CarProfileSync.BODY_COUPE) {
+                drawPart(unitBox, 0f, bodyCenterY + 0.12f, rearZ + 0.008f, carW * 0.50f, 0.045f, 0.04f, 0f, 0f, 0f,
+                        0.88f, 0.08f, 0.10f, 0.92f, 0f, true);
+            }
+            // Rear license plate
+            drawPart(unitBox, 0f, rideH + 0.22f, rearZ + 0.02f, 0.44f, 0.13f, 0.02f, 0f, 0f, 0f,
+                    0.96f, 0.97f, 0.99f, bodyAlpha, 0.2f, true);
+            drawPart(unitBox, 0f, rideH + 0.27f, rearZ + 0.025f, 0.44f, 0.035f, 0.02f, 0f, 0f, 0f,
+                    0.02f, 0.22f, 0.66f, bodyAlpha, 0.2f, true);
+        }
+
+        private void drawArticulatedDoor(float hingeX, float y, float hingeZ, float len, float h, float rotYDeg, float alpha) {
+            Matrix.setIdentityM(modelM, 0);
+            Matrix.translateM(modelM, 0, hingeX, y, hingeZ);
+            Matrix.rotateM(modelM, 0, rotYDeg, 0f, 1f, 0f);
+            Matrix.translateM(modelM, 0, 0f, 0f, len * 0.5f);
+            Matrix.scaleM(modelM, 0, 0.07f, h, len);
+            drawMeshWithCurrentModel(unitBox, paintR, paintG, paintB, alpha, 0.90f, false);
+
+            // Upper glass window frame on open door
+            Matrix.setIdentityM(modelM, 0);
+            Matrix.translateM(modelM, 0, hingeX, y + h * 0.72f, hingeZ);
+            Matrix.rotateM(modelM, 0, rotYDeg, 0f, 1f, 0f);
+            Matrix.translateM(modelM, 0, 0f, 0f, len * 0.5f);
+            Matrix.scaleM(modelM, 0, 0.04f, h * 0.58f, len * 0.82f);
+            drawMeshWithCurrentModel(unitBox, 0.07f, 0.09f, 0.13f, alpha * 0.85f, 1.1f, false);
+        }
+
+        private void drawWheel(float x, float y, float z, float radius, float steerDeg) {
+            // Rubber tire
+            drawPart(wheelCyl, x, y, z, 0.22f, radius, radius, 0f, steerDeg, 0f,
+                    0.09f, 0.09f, 0.10f, 1f, 0.15f, false);
+            // Metallic silver alloy rim
+            drawPart(wheelCyl, x, y, z, 0.24f, radius * 0.62f, radius * 0.62f, 0f, steerDeg, 0f,
+                    0.78f, 0.82f, 0.86f, 1f, 1.1f, false);
+        }
+
+        private void drawPart(Mesh mesh, float tx, float ty, float tz,
+                              float sx, float sy, float sz,
+                              float rx, float ry, float rz,
+                              float r, float g, float b, float a,
+                              float shiny, boolean unlit) {
+            Matrix.setIdentityM(modelM, 0);
+            Matrix.translateM(modelM, 0, tx, ty, tz);
+            if (ry != 0f) Matrix.rotateM(modelM, 0, ry, 0f, 1f, 0f);
+            if (rx != 0f) Matrix.rotateM(modelM, 0, rx, 1f, 0f, 0f);
+            if (rz != 0f) Matrix.rotateM(modelM, 0, rz, 0f, 0f, 1f);
+            Matrix.scaleM(modelM, 0, sx, sy, sz);
+            drawMeshWithCurrentModel(mesh, r, g, b, a, shiny, unlit);
+        }
+
+        private void drawMeshWithCurrentModel(Mesh mesh, float r, float g, float b, float a, float shiny, boolean unlit) {
+            Matrix.multiplyMM(mvpM, 0, vpM, 0, modelM, 0);
+            GLES20.glUniformMatrix4fv(hMVP, 1, false, mvpM, 0);
+            GLES20.glUniformMatrix4fv(hModel, 1, false, modelM, 0);
+            GLES20.glUniform4f(hColor, r, g, b, a);
+            GLES20.glUniform1f(hShiny, shiny);
+            GLES20.glUniform1f(hUnlit, unlit ? 1f : 0f);
+
+            mesh.vbo.position(0);
+            GLES20.glEnableVertexAttribArray(hPos);
+            GLES20.glVertexAttribPointer(hPos, 3, GLES20.GL_FLOAT, false, 24, mesh.vbo);
+
+            mesh.vbo.position(3);
+            GLES20.glEnableVertexAttribArray(hNorm);
+            GLES20.glVertexAttribPointer(hNorm, 3, GLES20.GL_FLOAT, false, 24, mesh.vbo);
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertCount);
+        }
+
+        private static float lerpAngle(float cur, float tgt, float k) {
+            float diff = ((tgt - cur + 540f) % 360f) - 180f;
+            return cur + diff * k;
+        }
+
+        private static int buildProgram(String vs, String fs) {
+            int v = compileShader(GLES20.GL_VERTEX_SHADER, vs);
+            int f = compileShader(GLES20.GL_FRAGMENT_SHADER, fs);
+            int p = GLES20.glCreateProgram();
+            GLES20.glAttachShader(p, v);
+            GLES20.glAttachShader(p, f);
+            GLES20.glLinkProgram(p);
+            return p;
+        }
+
+        private static int compileShader(int type, String src) {
+            int s = GLES20.glCreateShader(type);
+            GLES20.glShaderSource(s, src);
+            GLES20.glCompileShader(s);
+            return s;
+        }
+
+        // ---- PROCEDURAL 3D MESH BUILDERS ----
+        private static class Mesh {
+            final FloatBuffer vbo;
+            final int vertCount;
+            Mesh(float[] data) {
+                vertCount = data.length / 6;
+                ByteBuffer bb = ByteBuffer.allocateDirect(data.length * 4).order(ByteOrder.nativeOrder());
+                vbo = bb.asFloatBuffer();
+                vbo.put(data).position(0);
+            }
+        }
+
+        private static Mesh createBoxMesh() {
+            return createTrapezoidMesh(1f, 1f);
+        }
+
+        /** Smoothly chamfered/rounded automotive body shell with tapered nose & rounded fenders. */
+        private static Mesh createRoundedCarBodyMesh() {
+            // 16-point rounded rectangle contour in XZ, lofted across 4 vertical levels (sill, belt, shoulder, top)
+            float[][] ring = makeRoundedRectRing(0.50f, 0.50f, 0.11f, 3);
+            float[] ys = new float[]{-0.50f, -0.15f, 0.32f, 0.50f};
+            float[] sx = new float[]{ 0.92f,  1.00f, 0.96f, 0.84f};
+            float[] sz = new float[]{ 0.94f,  1.00f, 0.97f, 0.88f};
+            return loftRings(ring, ys, sx, sz);
+        }
+
+        /** Smoothly rounded automotive greenhouse dome with sloped windshield & curved pillars. */
+        private static Mesh createRoundedCabinMesh() {
+            float[][] ring = makeRoundedRectRing(0.50f, 0.50f, 0.12f, 3);
+            float[] ys = new float[]{-0.50f, 0.15f, 0.45f, 0.50f};
+            float[] sx = new float[]{ 1.00f, 0.86f, 0.76f, 0.72f};
+            float[] sz = new float[]{ 1.00f, 0.78f, 0.64f, 0.60f};
+            return loftRings(ring, ys, sx, sz);
+        }
+
+        private static float[][] makeRoundedRectRing(float hx, float hz, float rad, int cornerSteps) {
+            List<float[]> pts = new ArrayList<float[]>();
+            float[][] centers = new float[][]{
+                    { hx - rad,  hz - rad,   0f,  90f},
+                    {-hx + rad,  hz - rad,  90f, 180f},
+                    {-hx + rad, -hz + rad, 180f, 270f},
+                    { hx - rad, -hz + rad, 270f, 360f}
+            };
+            for (float[] c : centers) {
+                for (int s = 0; s <= cornerSteps; s++) {
+                    double ang = Math.toRadians(c[2] + (c[3] - c[2]) * s / cornerSteps);
+                    float x = c[0] + (float) Math.cos(ang) * rad;
+                    float z = c[1] + (float) Math.sin(ang) * rad;
+                    pts.add(new float[]{x, z});
+                }
+            }
+            return pts.toArray(new float[0][]);
+        }
+
+        private static Mesh loftRings(float[][] ring, float[] ys, float[] sx, float[] sz) {
+            List<Float> out = new ArrayList<Float>();
+            int n = ring.length;
+            // Side strips
+            for (int lv = 0; lv < ys.length - 1; lv++) {
+                for (int i = 0; i < n; i++) {
+                    int j = (i + 1) % n;
+                    float[] a = {ring[i][0] * sx[lv], ys[lv], ring[i][1] * sz[lv]};
+                    float[] b = {ring[j][0] * sx[lv], ys[lv], ring[j][1] * sz[lv]};
+                    float[] c = {ring[j][0] * sx[lv + 1], ys[lv + 1], ring[j][1] * sz[lv + 1]};
+                    float[] d = {ring[i][0] * sx[lv + 1], ys[lv + 1], ring[i][1] * sz[lv + 1]};
+                    addQuad(out, a, b, c, d);
+                }
+            }
+            // Top cap
+            int top = ys.length - 1;
+            float[] topCenter = {0f, ys[top], 0f};
+            for (int i = 0; i < n; i++) {
+                int j = (i + 1) % n;
+                float[] p0 = {ring[i][0] * sx[top], ys[top], ring[i][1] * sz[top]};
+                float[] p1 = {ring[j][0] * sx[top], ys[top], ring[j][1] * sz[top]};
+                addTri(out, topCenter, p1, p0);
+            }
+            // Bottom cap
+            float[] botCenter = {0f, ys[0], 0f};
+            for (int i = 0; i < n; i++) {
+                int j = (i + 1) % n;
+                float[] p0 = {ring[i][0] * sx[0], ys[0], ring[i][1] * sz[0]};
+                float[] p1 = {ring[j][0] * sx[0], ys[0], ring[j][1] * sz[0]};
+                addTri(out, botCenter, p0, p1);
+            }
+            return toMesh(out);
+        }
+
+        /** Unit [-0.5..0.5] cube whose top face is tapered by topScaleX / topScaleZ for sleek automotive cabin slopes. */
+        private static Mesh createTrapezoidMesh(float topScaleX, float topScaleZ) {
+            float bx = 0.5f, bz = 0.5f;
+            float tx = 0.5f * topScaleX, tz = 0.5f * topScaleZ;
+            float y0 = -0.5f, y1 = 0.5f;
+
+            float[][] v = new float[][]{
+                    {-bx, y0,  bz}, { bx, y0,  bz}, { bx, y0, -bz}, {-bx, y0, -bz}, // bottom 0..3
+                    {-tx, y1,  tz}, { tx, y1,  tz}, { tx, y1, -tz}, {-tx, y1, -tz}  // top 4..7
+            };
+            int[][] quads = new int[][]{
+                    {4, 5, 6, 7}, // Top
+                    {3, 2, 1, 0}, // Bottom
+                    {0, 1, 5, 4}, // +Z (Rear)
+                    {2, 3, 7, 6}, // -Z (Front)
+                    {1, 2, 6, 5}, // +X (Right)
+                    {3, 0, 4, 7}  // -X (Left)
+            };
+            List<Float> out = new ArrayList<Float>();
+            for (int[] q : quads) {
+                addQuad(out, v[q[0]], v[q[1]], v[q[2]], v[q[3]]);
+            }
+            return toMesh(out);
+        }
+
+        /** Cylinder along X-axis (width [-0.5..0.5], radius 1 in YZ) for realistic 3D car wheels. */
+        private static Mesh createWheelCylinderMesh(int segs) {
+            List<Float> out = new ArrayList<Float>();
+            float xL = -0.5f, xR = 0.5f;
+            for (int i = 0; i < segs; i++) {
+                double a0 = 2.0 * Math.PI * i / segs;
+                double a1 = 2.0 * Math.PI * (i + 1) / segs;
+                float y0 = (float) Math.cos(a0), z0 = (float) Math.sin(a0);
+                float y1 = (float) Math.cos(a1), z1 = (float) Math.sin(a1);
+
+                // Tread quad
+                addQuad(out,
+                        new float[]{xL, y0, z0}, new float[]{xR, y0, z0},
+                        new float[]{xR, y1, z1}, new float[]{xL, y1, z1});
+                // Left disc tri
+                addTri(out, new float[]{xL, 0, 0}, new float[]{xL, y1, z1}, new float[]{xL, y0, z0});
+                // Right disc tri
+                addTri(out, new float[]{xR, 0, 0}, new float[]{xR, y0, z0}, new float[]{xR, y1, z1});
+            }
+            return toMesh(out);
+        }
+
+        private static void addQuad(List<Float> out, float[] a, float[] b, float[] c, float[] d) {
+            addTri(out, a, b, c);
+            addTri(out, a, c, d);
+        }
+
+        private static void addTri(List<Float> out, float[] a, float[] b, float[] c) {
+            float ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+            float vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            float nx = uy * vz - uz * vy;
+            float ny = uz * vx - ux * vz;
+            float nz = ux * vy - uy * vx;
+            float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (len < 1e-6f) len = 1f;
+            nx /= len; ny /= len; nz /= len;
+            float[][] pts = new float[][]{a, b, c};
+            for (float[] p : pts) {
+                out.add(p[0]); out.add(p[1]); out.add(p[2]);
+                out.add(nx); out.add(ny); out.add(nz);
+            }
+        }
+
+        private static Mesh toMesh(List<Float> list) {
+            float[] arr = new float[list.size()];
+            for (int i = 0; i < arr.length; i++) arr[i] = list.get(i);
+            return new Mesh(arr);
+        }
+    }
+}

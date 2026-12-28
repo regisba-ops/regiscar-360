@@ -63,19 +63,29 @@ public class MainActivity extends Activity {
     private static final int TXT1 = Color.WHITE;
     private static final int TXT2 = Color.parseColor("#8B9BB4");
 
-    private static final int TAB_DVR = 0;
-    private static final int TAB_PHOTOS = 1;
-    private static final int TAB_PLATE = 2;
-    private static final int TAB_LIVE = 3;
+    private static final int TAB_360 = 0;
+    private static final int TAB_DVR = 1;
+    private static final int TAB_PHOTOS = 2;
+    private static final int TAB_PLATE = 3;
+    private static final int TAB_LIVE = 4;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newFixedThreadPool(2);
 
-    private int activeTab = TAB_DVR;
+    private int activeTab = TAB_360;
     private volatile DvrScanner.ScanResult scanResult = new DvrScanner.ScanResult();
     private DvrTransferServer transferServer;
     private UpdateManager updateManager;
     private LiveCameraController liveCam;
+
+    // 360 3D Simulator state (synced with Garage)
+    private CarProfileSync.Car3DProfile activeCarProfile;
+    private Car3DGlView car3dView;
+    private int active360ViewMode = Car3DGlView.VIEW_3D_FRONT;
+    private boolean doorsOpen360 = false;
+    private boolean transparentChassis360 = false;
+    private LinearLayout dock360Bar;
+    private TextView tv360CarHud;
 
     // Top bar views
     private LinearLayout tabsBar;
@@ -138,6 +148,7 @@ public class MainActivity extends Activity {
 
         updateManager = new UpdateManager(this);
         plateText = PlateGenerator.readSavedRegisCarPlate();
+        activeCarProfile = CarProfileSync.loadActiveCarProfile();
         transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
             @Override public DvrScanner.ScanResult getCurrentScan() { return scanResult; }
         });
@@ -164,12 +175,21 @@ public class MainActivity extends Activity {
         super.onResume();
         ui.removeCallbacks(seekTicker);
         ui.post(seekTicker);
+        // Re-sync active car from RegisCar Launcher Garage whenever returning to app
+        CarProfileSync.Car3DProfile synced = CarProfileSync.loadActiveCarProfile();
+        if (synced != null) {
+            activeCarProfile = synced;
+            if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+            update360HudLabel();
+        }
+        if (car3dView != null) { try { car3dView.onResume(); } catch (Exception ignored) {} }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         ui.removeCallbacks(seekTicker);
+        if (car3dView != null) { try { car3dView.onPause(); } catch (Exception ignored) {} }
         if (liveCam != null) liveCam.closeCamera();
         try {
             if (mediaPlayer != null && mediaPlayer.isPlaying()) mediaPlayer.pause();
@@ -281,20 +301,20 @@ public class MainActivity extends Activity {
 
     private void rebuildTabsBar() {
         tabsBar.removeAllViews();
-        String[] labels = new String[]{"DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
+        String[] labels = new String[]{"Visão 360° 3D", "DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             boolean sel = (activeTab == idx);
             TextView tv = new TextView(this);
             tv.setText(labels[i]);
             tv.setGravity(Gravity.CENTER);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             tv.setTypeface(null, Typeface.BOLD);
             tv.setTextColor(sel ? BG : TXT1);
             tv.setBackground(makeRounded(sel ? ACCENT : CARD, sel ? ACCENT : STROKE, 12, 1));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
             lp.gravity = Gravity.CENTER_VERTICAL;
-            if (i > 0) lp.leftMargin = dp(6);
+            if (i > 0) lp.leftMargin = dp(5);
             tv.setLayoutParams(lp);
             tv.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -311,13 +331,252 @@ public class MainActivity extends Activity {
 
     private void renderActiveTab() {
         releaseMediaPlayer();
+        if (car3dView != null) {
+            try { car3dView.onPause(); } catch (Exception ignored) {}
+            car3dView = null;
+        }
         if (liveCam != null) liveCam.closeCamera();
         contentFrame.removeAllViews();
 
-        if (activeTab == TAB_DVR) renderDvrTab();
+        if (activeTab == TAB_360) render360SimTab();
+        else if (activeTab == TAB_DVR) renderDvrTab();
         else if (activeTab == TAB_PHOTOS) renderPhotosTab();
         else if (activeTab == TAB_PLATE) renderPlateTab();
         else renderLiveCameraTab();
+    }
+
+    // ---- TAB 0: 360° 3D PANORAMIC VIEW (LEFT TOP-DOWN + RIGHT MULTI-ANGLE SYNCED WITH GARAGE) ----
+    private void render360SimTab() {
+        if (activeCarProfile == null) activeCarProfile = CarProfileSync.loadActiveCarProfile();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Main Dual-Viewport OpenGL ES 3D Stage
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackground(makeRounded(Color.BLACK, STROKE, 14, 1));
+        stage.setPadding(dp(2), dp(2), dp(2), dp(2));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        stage.setLayoutParams(stLp);
+
+        car3dView = new Car3DGlView(this, false);
+        car3dView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        car3dView.setCarProfile(activeCarProfile);
+        car3dView.setViewMode(active360ViewMode);
+        car3dView.setDoorsOpen(doorsOpen360);
+        car3dView.setTransparentChassis(transparentChassis360);
+        car3dView.setInteractionListener(new Car3DGlView.ViewInteractionListener() {
+            @Override public void onViewModeChanged(int newMode) {
+                active360ViewMode = newMode;
+                rebuild360BottomDock();
+                update360HudLabel();
+            }
+        });
+        stage.addView(car3dView);
+
+        // Subtle crisp divider line between Left 34% (Top-Down) and Right 66% (Multi-Angle)
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#8000D4FF"));
+        FrameLayout.LayoutParams divLp = new FrameLayout.LayoutParams(dp(2), ViewGroup.LayoutParams.MATCH_PARENT);
+        divLp.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.34f) - dp(16);
+        divider.setLayoutParams(divLp);
+        stage.addView(divider);
+
+        // Top-Left HUD Pill (Bird's-Eye instructions)
+        TextView tvTopLeft = new TextView(this);
+        tvTopLeft.setText("VISTA SUPERIOR 360° • Toque nos lados");
+        tvTopLeft.setTextColor(ACCENT);
+        tvTopLeft.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvTopLeft.setTypeface(null, Typeface.BOLD);
+        tvTopLeft.setPadding(dp(10), dp(5), dp(10), dp(5));
+        tvTopLeft.setBackground(makeRounded(Color.parseColor("#CC0A0E14"), STROKE, 10, 1));
+        FrameLayout.LayoutParams tlLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        tlLp.leftMargin = dp(10);
+        tlLp.topMargin = dp(10);
+        tvTopLeft.setLayoutParams(tlLp);
+        stage.addView(tvTopLeft);
+
+        // Top-Right HUD Pill (Active Garage Car + Angle + Orbit tip)
+        tv360CarHud = new TextView(this);
+        tv360CarHud.setTextColor(TXT1);
+        tv360CarHud.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv360CarHud.setTypeface(null, Typeface.BOLD);
+        tv360CarHud.setPadding(dp(12), dp(5), dp(12), dp(5));
+        tv360CarHud.setBackground(makeRounded(Color.parseColor("#CC0A0E14"), ACCENT, 10, 1));
+        FrameLayout.LayoutParams trLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        trLp.rightMargin = dp(10);
+        trLp.topMargin = dp(10);
+        tv360CarHud.setLayoutParams(trLp);
+        tv360CarHud.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { open360CarPickerDialog(); }
+        });
+        stage.addView(tv360CarHud);
+        update360HudLabel();
+
+        // Compact Steering Angle Simulator Pill (bottom-right of 3D stage)
+        LinearLayout steerBox = new LinearLayout(this);
+        steerBox.setOrientation(LinearLayout.HORIZONTAL);
+        steerBox.setGravity(Gravity.CENTER_VERTICAL);
+        steerBox.setPadding(dp(10), dp(4), dp(10), dp(4));
+        steerBox.setBackground(makeRounded(Color.parseColor("#CC0A0E14"), STROKE, 10, 1));
+        FrameLayout.LayoutParams sbLp = new FrameLayout.LayoutParams(
+                dp(250), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+        sbLp.rightMargin = dp(10);
+        sbLp.bottomMargin = dp(10);
+        steerBox.setLayoutParams(sbLp);
+
+        TextView lblSteer = new TextView(this);
+        lblSteer.setText("Volante");
+        lblSteer.setTextColor(TXT2);
+        lblSteer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lblSteer.setTypeface(null, Typeface.BOLD);
+        steerBox.addView(lblSteer);
+
+        SeekBar sbSteer = new SeekBar(this);
+        sbSteer.setMax(64);
+        sbSteer.setProgress(32);
+        sbSteer.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sbSteer.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (car3dView != null) car3dView.setSteerAngleDeg(progress - 32);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        steerBox.addView(sbSteer);
+        stage.addView(steerBox);
+
+        root.addView(stage);
+
+        // OEM-Style Bottom Camera Angles & Controls Bar (like the reference head-unit 360 app!)
+        dock360Bar = new LinearLayout(this);
+        dock360Bar.setOrientation(LinearLayout.HORIZONTAL);
+        dock360Bar.setGravity(Gravity.CENTER_VERTICAL);
+        dock360Bar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
+        LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+        dkLp.topMargin = dp(8);
+        dock360Bar.setLayoutParams(dkLp);
+        root.addView(dock360Bar);
+
+        contentFrame.addView(root);
+        rebuild360BottomDock();
+    }
+
+    private void update360HudLabel() {
+        if (tv360CarHud == null || activeCarProfile == null) return;
+        String modeName;
+        switch (active360ViewMode) {
+            case Car3DGlView.VIEW_FRONT: modeName = "Câmera Frontal"; break;
+            case Car3DGlView.VIEW_REAR: modeName = "Câmera Traseira"; break;
+            case Car3DGlView.VIEW_LEFT: modeName = "Lateral Esquerda"; break;
+            case Car3DGlView.VIEW_RIGHT: modeName = "Lateral Direita"; break;
+            case Car3DGlView.VIEW_3D_REAR: modeName = "3D Traseira"; break;
+            case Car3DGlView.VIEW_DUAL_CURB: modeName = "Estreitamento / Rodas"; break;
+            case Car3DGlView.VIEW_ORBIT_AUTO: modeName = "Giro 360° Automático"; break;
+            default: modeName = "3D Frontal"; break;
+        }
+        tv360CarHud.setText(activeCarProfile.name + " (" + activeCarProfile.getBodyLabel() + ")  •  " + modeName + "  •  Arraste 360°");
+    }
+
+    private void rebuild360BottomDock() {
+        if (dock360Bar == null) return;
+        dock360Bar.removeAllViews();
+
+        final Object[][] angleBtns = new Object[][]{
+                {"⬆ Frente", Car3DGlView.VIEW_FRONT},
+                {"⬇ Trás", Car3DGlView.VIEW_REAR},
+                {"⬅ Esq.", Car3DGlView.VIEW_LEFT},
+                {"➡ Dir.", Car3DGlView.VIEW_RIGHT},
+                {"3D Frente", Car3DGlView.VIEW_3D_FRONT},
+                {"3D Trás", Car3DGlView.VIEW_3D_REAR},
+                {"Rodas", Car3DGlView.VIEW_DUAL_CURB},
+                {"Giro 360°", Car3DGlView.VIEW_ORBIT_AUTO}
+        };
+
+        for (int i = 0; i < angleBtns.length; i++) {
+            final String label = (String) angleBtns[i][0];
+            final int mode = (Integer) angleBtns[i][1];
+            boolean sel = (active360ViewMode == mode);
+            Button b = makeBtn(label, sel ? ACCENT : BTN, sel ? BG : TXT1);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 5));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    active360ViewMode = mode;
+                    if (car3dView != null) car3dView.setViewMode(mode);
+                    rebuild360BottomDock();
+                    update360HudLabel();
+                }
+            });
+            dock360Bar.addView(b);
+        }
+
+        // Toggle Transparent Chassis
+        Button bChassi = makeBtn(transparentChassis360 ? "Chassi ON" : "Chassi",
+                transparentChassis360 ? GREEN : BTN, transparentChassis360 ? BG : GREEN);
+        bChassi.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bChassi.setLayoutParams(lpWeight(1f, 5));
+        bChassi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                transparentChassis360 = !transparentChassis360;
+                if (car3dView != null) car3dView.setTransparentChassis(transparentChassis360);
+                rebuild360BottomDock();
+            }
+        });
+        dock360Bar.addView(bChassi);
+
+        // Toggle Open Doors Animation (just like OEM 360 reference!)
+        Button bDoors = makeBtn(doorsOpen360 ? "Portas ON" : "Portas",
+                doorsOpen360 ? AMBER : BTN, doorsOpen360 ? BG : AMBER);
+        bDoors.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bDoors.setLayoutParams(lpWeight(1f, 5));
+        bDoors.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                doorsOpen360 = !doorsOpen360;
+                if (car3dView != null) car3dView.setDoorsOpen(doorsOpen360);
+                rebuild360BottomDock();
+            }
+        });
+        dock360Bar.addView(bDoors);
+
+        // Switch Garage Car Model right inside 360 view
+        Button bCar = makeBtn("Trocar Carro", Color.parseColor("#1D2E42"), ACCENT);
+        bCar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        bCar.setLayoutParams(lpWeight(1.15f, 5));
+        bCar.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { open360CarPickerDialog(); }
+        });
+        dock360Bar.addView(bCar);
+    }
+
+    private void open360CarPickerDialog() {
+        final List<CarProfileSync.Car3DProfile> list = CarProfileSync.getAllBuiltInProfiles();
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            CarProfileSync.Car3DProfile p = list.get(i);
+            labels[i] = p.name + "  [" + p.getBodyLabel() + "]";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Simular Modelo 3D da Garagem (" + list.size() + " modelos)")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        activeCarProfile = list.get(which);
+                        CarProfileSync.saveActiveCarProfile(activeCarProfile);
+                        if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+                        update360HudLabel();
+                        Toast.makeText(MainActivity.this, "Modelo 3D atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Fechar", null)
+                .show();
     }
 
     private void rescanMediaAsync() {
