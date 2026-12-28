@@ -38,6 +38,58 @@ public class PlateGenerator {
         return new File(dir, "plate_backup_original.jpg");
     }
 
+    public static File getStyleSyncFile() {
+        File dir = new File(Environment.getExternalStorageDirectory(), "RegisCar");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, "plate_style.json");
+    }
+
+    public static void saveSharedPlateConfig(String rawPlate, String citySubtitle, int style) {
+        try {
+            String clean = rawPlate == null ? "" : rawPlate.trim().toUpperCase(Locale.US);
+            JSONObject o = new JSONObject();
+            o.put("plate", clean);
+            o.put("city", citySubtitle == null ? "" : citySubtitle.trim().toUpperCase(Locale.US));
+            o.put("style", style);
+            o.put("updatedAt", System.currentTimeMillis());
+            FileOutputStream fos = new FileOutputStream(getStyleSyncFile());
+            fos.write(o.toString(2).getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+        } catch (Exception ignored) {}
+    }
+
+    public static int readSavedPlateStyle() {
+        try {
+            File f = getStyleSyncFile();
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                return new JSONObject(sb.toString()).optInt("style", STYLE_MERCOSUL);
+            }
+        } catch (Exception ignored) {}
+        return STYLE_MERCOSUL;
+    }
+
+    public static String readSavedPlateCity() {
+        try {
+            File f = getStyleSyncFile();
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                String c = new JSONObject(sb.toString()).optString("city", "").trim();
+                if (!c.isEmpty()) return c;
+            }
+        } catch (Exception ignored) {}
+        return "GOIANIA - GO";
+    }
+
     public static String readSavedRegisCarPlate() {
         // 1. Primary source: RegisCar Launcher Trip Computer (/sdcard/RegisCar/veiculo.json)
         try {
@@ -50,6 +102,20 @@ public class PlateGenerator {
                 br.close();
                 JSONObject obj = new JSONObject(sb.toString());
                 String p = obj.optString("plate", "").trim().toUpperCase(Locale.US);
+                if (!p.isEmpty()) return p;
+            }
+        } catch (Exception ignored) {}
+
+        // 2. Fallback: explicitly applied plate in /sdcard/RegisCar/plate_style.json
+        try {
+            File f = getStyleSyncFile();
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                String p = new JSONObject(sb.toString()).optString("plate", "").trim().toUpperCase(Locale.US);
                 if (!p.isEmpty()) return p;
             }
         } catch (Exception ignored) {}
@@ -220,6 +286,7 @@ public class PlateGenerator {
     }
 
     public static void saveToAvm360(String rawPlate, String citySubtitle, int style) throws Exception {
+        saveSharedPlateConfig(rawPlate, citySubtitle, style);
         File target = getPlateFile();
         File backup = getBackupPlateFile();
         if (target.exists() && !backup.exists()) {

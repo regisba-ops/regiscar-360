@@ -217,6 +217,8 @@ public class MainActivity extends Activity {
         stitchConfig = StitchConfig.load(this);
         StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse, stitchConfig.reverseExitFrontSec);
         plateText = PlateGenerator.readSavedRegisCarPlate();
+        plateCity = PlateGenerator.readSavedPlateCity();
+        plateStyle = PlateGenerator.readSavedPlateStyle();
         activeCarProfile = CarProfileSync.loadActiveCarProfile();
         transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
             @Override public DvrScanner.ScanResult getCurrentScan() { return scanResult; }
@@ -439,6 +441,9 @@ public class MainActivity extends Activity {
             plateText = bordoPlate;
         }
         if (car3dView != null) {
+            car3dView.setPlateConfig(plateText, plateCity, plateStyle);
+        }
+        if (car3dView != null) {
             try { car3dView.onResume(); } catch (Exception ignored) {}
             if (activeTab == TAB_360 && stitchOesTexture != null) {
                 startStitchFeedFor360();
@@ -659,6 +664,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         car3dView.setCarProfile(activeCarProfile);
         car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
+        car3dView.setPlateConfig(plateText, plateCity, plateStyle);
         car3dView.setViewMode(active360ViewMode);
         car3dView.setDoorsOpen(doorsOpen360);
         car3dView.setTransparentChassis(transparentChassis360);
@@ -3075,15 +3081,22 @@ public class MainActivity extends Activity {
         edPlate.addTextChangedListener(tw);
         edCity.addTextChangedListener(tw);
 
-        Button bApply = makeBtn("Aplicar Placa no 360 Panoramic", GREEN, BG);
+        Button bApply = makeBtn("Aplicar Placa no Carro 360° e Launcher", GREEN, BG);
         LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         apLp.bottomMargin = dp(10);
         bApply.setLayoutParams(apLp);
         bApply.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
-                    PlateGenerator.saveToAvm360(edPlate.getText().toString(), edCity.getText().toString(), plateStyle);
-                    Toast.makeText(MainActivity.this, "Placa aplicada em /sdcard/3603D/plate.jpg! Abra o 360° para conferir.", Toast.LENGTH_LONG).show();
+                    plateText = edPlate.getText().toString().trim().toUpperCase(Locale.US);
+                    plateCity = edCity.getText().toString().trim().toUpperCase(Locale.US);
+                    PlateGenerator.saveToAvm360(plateText, plateCity, plateStyle);
+                    if (car3dView != null) {
+                        car3dView.setPlateConfig(plateText, plateCity, plateStyle);
+                    }
+                    Toast.makeText(MainActivity.this,
+                            "✓ Placa " + plateText + " aplicada no carro do RegisCar 360 e na Tela Principal!",
+                            Toast.LENGTH_LONG).show();
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, "Erro ao salvar placa: " + e.getMessage(), Toast.LENGTH_LONG).show();
                 }

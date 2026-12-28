@@ -3,7 +3,9 @@ package com.regiscar.cam360;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES20;
@@ -164,6 +166,12 @@ public class Car3DGlView extends GLSurfaceView {
         });
     }
 
+    public void setPlateConfig(final String plateText, final String plateCity, final int plateStyle) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.updatePlateConfig(plateText, plateCity, plateStyle); }
+        });
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int w = getWidth();
@@ -298,15 +306,24 @@ public class Car3DGlView extends GLSurfaceView {
         private static final int TEX_REAR = 4;
         private static final int TEX_LEFT = 5;
         private static final int TEX_RIGHT = 6;
+        private static final int TEX_3D_FRONT_MIRROR = 7;
+        private static final int TEX_3D_REAR_MIRROR = 8;
 
         private final Context appCtx;
         private int spriteProg;
         private int shMVP, shPos, shUv, shTex, shAlpha, shFlipX;
-        private final int[] fitTexIds = new int[7];
-        private final float[] fitTexAspects = new float[]{0.54f, 1.50f, 1.50f, 1.32f, 1.32f, 1.85f, 1.85f};
+        private final int[] fitTexIds = new int[9];
+        private final float[] fitTexAspects = new float[]{0.54f, 1.50f, 1.50f, 1.32f, 1.32f, 1.85f, 1.85f, 1.50f, 1.50f};
+        private int plateTexId = 0;
         private boolean fitTexturesLoaded = false;
+        private boolean plateTexturesDirty = false;
+        private String curPlateText = "";
+        private String curPlateCity = "";
+        private int curPlateStyle = PlateGenerator.STYLE_MERCOSUL;
         private FloatBuffer topSpriteVbo;
         private FloatBuffer ndcSpriteVbo;
+        private FloatBuffer plate3dFrontVbo;
+        private FloatBuffer plate3dRearVbo;
         private final float[] identityM = new float[16];
         private final float[] spriteM = new float[16];
 
@@ -358,6 +375,16 @@ public class Car3DGlView extends GLSurfaceView {
             this.transparentBg = transparentBg;
             this.surfaceReadyCb = surfaceReadyCb;
             Matrix.setIdentityM(identityM, 0);
+            this.curPlateText = PlateGenerator.readSavedRegisCarPlate();
+            this.curPlateCity = PlateGenerator.readSavedPlateCity();
+            this.curPlateStyle = PlateGenerator.readSavedPlateStyle();
+        }
+
+        void updatePlateConfig(String text, String city, int style) {
+            this.curPlateText = (text == null || text.trim().isEmpty()) ? PlateGenerator.readSavedRegisCarPlate() : text.trim().toUpperCase(java.util.Locale.US);
+            this.curPlateCity = city == null ? "" : city.trim().toUpperCase(java.util.Locale.US);
+            this.curPlateStyle = style;
+            this.plateTexturesDirty = true;
         }
 
         SurfaceTexture getOesSurfaceTexture() {
@@ -483,6 +510,10 @@ public class Car3DGlView extends GLSurfaceView {
             curSteerDeg += (targetSteerDeg - curSteerDeg) * 0.16f;
 
             stitchBowl.updateFrameTextures();
+            if (plateTexturesDirty && fitTexturesLoaded) {
+                plateTexturesDirty = false;
+                uploadStampedPlateTextures();
+            }
 
             if (transparentBg && cameraOverlayMode && !stitchBowl.hasAnyLiveFeed()) {
                 GLES20.glClearColor(0f, 0f, 0f, 0f);
@@ -607,36 +638,134 @@ public class Car3DGlView extends GLSurfaceView {
             ndcSpriteVbo = ByteBuffer.allocateDirect(ndcVerts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
             ndcSpriteVbo.put(ndcVerts).position(0);
 
-            int[] resIds = new int[]{
-                    R.drawable.fit2007_top,
-                    R.drawable.fit2007_3d_front,
-                    R.drawable.fit2007_3d_rear,
-                    R.drawable.fit2007_front,
-                    R.drawable.fit2007_rear,
-                    R.drawable.fit2007_left,
-                    R.drawable.fit2007_right
+            // Unit quad in XY plane for 3D Front license plate (facing -Z, readable left-to-right from front!)
+            float[] p3f = new float[]{
+                     0.5f,  0.5f, 0f,  0f, 0f,
+                    -0.5f,  0.5f, 0f,  1f, 0f,
+                     0.5f, -0.5f, 0f,  0f, 1f,
+                    -0.5f, -0.5f, 0f,  1f, 1f
             };
-            GLES20.glGenTextures(7, fitTexIds, 0);
-            int okCount = 0;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inScaled = false;
-            for (int i = 0; i < resIds.length; i++) {
-                try {
-                    Bitmap bmp = BitmapFactory.decodeResource(appCtx.getResources(), resIds[i], opts);
-                    if (bmp != null) {
-                        fitTexAspects[i] = bmp.getWidth() / (float) Math.max(1, bmp.getHeight());
-                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fitTexIds[i]);
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0);
-                        bmp.recycle();
-                        okCount++;
-                    }
-                } catch (Exception ignored) {}
+            plate3dFrontVbo = ByteBuffer.allocateDirect(p3f.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            plate3dFrontVbo.put(p3f).position(0);
+
+            // Unit quad in XY plane for 3D Rear license plate (facing +Z, readable left-to-right from rear!)
+            float[] p3r = new float[]{
+                    -0.5f,  0.5f, 0f,  0f, 0f,
+                     0.5f,  0.5f, 0f,  1f, 0f,
+                    -0.5f, -0.5f, 0f,  0f, 1f,
+                     0.5f, -0.5f, 0f,  1f, 1f
+            };
+            plate3dRearVbo = ByteBuffer.allocateDirect(p3r.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            plate3dRearVbo.put(p3r).position(0);
+
+            GLES20.glGenTextures(9, fitTexIds, 0);
+            int[] pt = new int[1];
+            GLES20.glGenTextures(1, pt, 0);
+            plateTexId = pt[0];
+
+            // Upload static non-plate angles once (Top, Left, Right)
+            uploadResourceTex(TEX_TOP, R.drawable.fit2007_top, null, null, false);
+            uploadResourceTex(TEX_LEFT, R.drawable.fit2007_left, null, null, false);
+            uploadResourceTex(TEX_RIGHT, R.drawable.fit2007_right, null, null, false);
+
+            // Upload plate texture + all 6 front/rear/3D angles stamped with user's REAL license plate!
+            uploadStampedPlateTextures();
+            fitTexturesLoaded = true;
+        }
+
+        private void uploadStampedPlateTextures() {
+            Bitmap plateBmp = PlateGenerator.renderPlateBanner(curPlateText, curPlateCity, curPlateStyle, 360, 120);
+
+            // 1. Standalone texture for the 3D Model's front & rear license plates
+            if (plateTexId != 0 && plateBmp != null) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, plateTexId);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, plateBmp, 0);
             }
-            fitTexturesLoaded = (okCount == 7);
+
+            // 2. Exact pixel-measured normalized 4-corner quads [TLx,TLy, TRx,TRy, BRx,BRy, BLx,BLy] on Fit 2007 photos
+            float[] frontPoly = new float[]{
+                    0.376f, 0.728f,  0.620f, 0.728f,  0.620f, 0.808f,  0.376f, 0.808f
+            };
+            float[] rearPoly = new float[]{
+                    0.402f, 0.502f,  0.597f, 0.502f,  0.597f, 0.583f,  0.402f, 0.583f
+            };
+            float[] front3dPoly = new float[]{
+                    0.084f, 0.715f,  0.184f, 0.753f,  0.184f, 0.826f,  0.084f, 0.788f
+            };
+            float[] front3dMirrorPoly = new float[]{
+                    1f - 0.184f, 0.753f,  1f - 0.084f, 0.715f,  1f - 0.084f, 0.788f,  1f - 0.184f, 0.826f
+            };
+            float[] rear3dPoly = new float[]{
+                    0.094f, 0.450f,  0.218f, 0.486f,  0.213f, 0.560f,  0.096f, 0.520f
+            };
+            float[] rear3dMirrorPoly = new float[]{
+                    1f - 0.218f, 0.486f,  1f - 0.094f, 0.450f,  1f - 0.096f, 0.520f,  1f - 0.213f, 0.560f
+            };
+
+            uploadResourceTex(TEX_FRONT, R.drawable.fit2007_front, plateBmp, frontPoly, false);
+            uploadResourceTex(TEX_REAR, R.drawable.fit2007_rear, plateBmp, rearPoly, false);
+            uploadResourceTex(TEX_3D_FRONT, R.drawable.fit2007_3d_front, plateBmp, front3dPoly, false);
+            uploadResourceTex(TEX_3D_FRONT_MIRROR, R.drawable.fit2007_3d_front, plateBmp, front3dMirrorPoly, true);
+            uploadResourceTex(TEX_3D_REAR, R.drawable.fit2007_3d_rear, plateBmp, rear3dPoly, false);
+            uploadResourceTex(TEX_3D_REAR_MIRROR, R.drawable.fit2007_3d_rear, plateBmp, rear3dMirrorPoly, true);
+
+            if (plateBmp != null) plateBmp.recycle();
+        }
+
+        private void uploadResourceTex(int slot, int resId, Bitmap plateBmp, float[] normPoly8, boolean mirrorSrcFirst) {
+            try {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inScaled = false;
+                Bitmap raw = BitmapFactory.decodeResource(appCtx.getResources(), resId, opts);
+                if (raw == null) return;
+                int w = raw.getWidth();
+                int h = raw.getHeight();
+                fitTexAspects[slot] = w / (float) Math.max(1, h);
+
+                Bitmap work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(work);
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                if (mirrorSrcFirst) {
+                    canvas.save();
+                    canvas.scale(-1f, 1f, w * 0.5f, h * 0.5f);
+                    canvas.drawBitmap(raw, 0f, 0f, p);
+                    canvas.restore();
+                } else {
+                    canvas.drawBitmap(raw, 0f, 0f, p);
+                }
+                raw.recycle();
+
+                if (plateBmp != null && normPoly8 != null && normPoly8.length == 8) {
+                    float[] srcPts = new float[]{
+                            0f, 0f,
+                            plateBmp.getWidth(), 0f,
+                            plateBmp.getWidth(), plateBmp.getHeight(),
+                            0f, plateBmp.getHeight()
+                    };
+                    float[] dstPts = new float[]{
+                            normPoly8[0] * w, normPoly8[1] * h,
+                            normPoly8[2] * w, normPoly8[3] * h,
+                            normPoly8[4] * w, normPoly8[5] * h,
+                            normPoly8[6] * w, normPoly8[7] * h
+                    };
+                    android.graphics.Matrix m = new android.graphics.Matrix();
+                    if (m.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) {
+                        canvas.drawBitmap(plateBmp, m, p);
+                    }
+                }
+
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fitTexIds[slot]);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, work, 0);
+                work.recycle();
+            } catch (Exception ignored) {}
         }
 
         private void drawRealisticCarTopDown() {
@@ -697,17 +826,15 @@ public class Car3DGlView extends GLSurfaceView {
             } else if (yaw >= 70f && yaw < 120f) {
                 texIdx = TEX_RIGHT;
             } else if (yaw >= 120f && yaw < 162f) {
-                texIdx = TEX_3D_FRONT;
-                flipX = true; // Front-right 3/4 view!
+                texIdx = TEX_3D_FRONT_MIRROR; // Pre-mirrored car with NON-mirrored readable license plate!
             } else if (yaw >= 162f && yaw < 198f) {
                 texIdx = TEX_FRONT;
             } else if (yaw >= 198f && yaw < 245f) {
-                texIdx = TEX_3D_FRONT; // Front-left 3/4 view!
+                texIdx = TEX_3D_FRONT;
             } else if (yaw >= 245f && yaw < 292f) {
                 texIdx = TEX_LEFT;
             } else {
-                texIdx = TEX_3D_REAR;
-                flipX = true; // Rear-left 3/4 view!
+                texIdx = TEX_3D_REAR_MIRROR; // Pre-mirrored car with NON-mirrored readable license plate!
             }
 
             float vpAspect = vpW / (float) Math.max(1, vpH);
@@ -974,11 +1101,12 @@ public class Car3DGlView extends GLSurfaceView {
                     0.96f, 0.98f, 1.0f, 1f, 0f, true);
             drawPart(unitBox, halfW * 0.68f, bodyCenterY + 0.11f, frontZ - 0.01f, carW * 0.25f, 0.12f, 0.06f, 0f, 0f, 0f,
                     0.96f, 0.98f, 1.0f, 1f, 0f, true);
-            // Front license plate (Mercosul white + blue top strip)
-            drawPart(unitBox, 0f, rideH + 0.16f, frontZ - 0.02f, 0.44f, 0.13f, 0.02f, 0f, 0f, 0f,
-                    0.96f, 0.97f, 0.99f, bodyAlpha, 0.2f, true);
-            drawPart(unitBox, 0f, rideH + 0.21f, frontZ - 0.025f, 0.44f, 0.035f, 0.02f, 0f, 0f, 0f,
-                    0.02f, 0.22f, 0.66f, bodyAlpha, 0.2f, true);
+            // Front REAL textured license plate (actual user plate from Trip Computer / Plate 3D!)
+            draw3dTexturedPlate(0f, rideH + 0.17f, frontZ - 0.028f, 0.50f, 0.165f, true, bodyAlpha);
+
+            // Rear REAL textured license plate (readable left-to-right from behind!)
+            draw3dTexturedPlate(0f, rideH + 0.25f, halfL + 0.028f, 0.50f, 0.165f, false, bodyAlpha);
+            GLES20.glUseProgram(program);
 
             // 10. Rear Glowing Red LED Taillights + Reverse White Lights + High-Mount Brake Light + Turn Signals
             float rearZ = halfL + 0.01f;
@@ -1045,6 +1173,36 @@ public class Car3DGlView extends GLSurfaceView {
             Matrix.translateM(modelM, 0, 0f, 0f, len * 0.5f);
             Matrix.scaleM(modelM, 0, 0.04f, h * 0.58f, len * 0.82f);
             drawMeshWithCurrentModel(unitBox, 0.07f, 0.09f, 0.13f, alpha * 0.85f, 1.1f, false);
+        }
+
+        private void draw3dTexturedPlate(float cx, float cy, float cz, float pw, float ph, boolean isFront, float alpha) {
+            if (plateTexId == 0 || spriteProg == 0) return;
+            FloatBuffer vbo = isFront ? plate3dFrontVbo : plate3dRearVbo;
+            if (vbo == null) return;
+            Matrix.setIdentityM(modelM, 0);
+            Matrix.translateM(modelM, 0, cx, cy, cz);
+            Matrix.scaleM(modelM, 0, pw, ph, 1f);
+            Matrix.multiplyMM(mvpM, 0, vpM, 0, modelM, 0);
+
+            GLES20.glUseProgram(spriteProg);
+            GLES20.glUniformMatrix4fv(shMVP, 1, false, mvpM, 0);
+            GLES20.glUniform1f(shAlpha, alpha);
+            GLES20.glUniform1f(shFlipX, 0f);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, plateTexId);
+            GLES20.glUniform1i(shTex, 0);
+
+            if (shPos >= 0 && shUv >= 0) {
+                vbo.position(0);
+                GLES20.glEnableVertexAttribArray(shPos);
+                GLES20.glVertexAttribPointer(shPos, 3, GLES20.GL_FLOAT, false, 20, vbo);
+                vbo.position(3);
+                GLES20.glEnableVertexAttribArray(shUv);
+                GLES20.glVertexAttribPointer(shUv, 2, GLES20.GL_FLOAT, false, 20, vbo);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+                GLES20.glDisableVertexAttribArray(shPos);
+                GLES20.glDisableVertexAttribArray(shUv);
+            }
         }
 
         private void drawWheel(float x, float y, float z, float radius, float steerDeg) {
