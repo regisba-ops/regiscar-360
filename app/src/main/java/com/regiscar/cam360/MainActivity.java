@@ -1,0 +1,1526 @@
+package com.regiscar.cam360;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int BG = Color.parseColor("#0A0E14");
+    private static final int CARD = Color.parseColor("#131A24");
+    private static final int STROKE = Color.parseColor("#223044");
+    private static final int BTN = Color.parseColor("#1B2433");
+    private static final int ACCENT = Color.parseColor("#00D4FF");
+    private static final int GREEN = Color.parseColor("#2EE59D");
+    private static final int AMBER = Color.parseColor("#FF9500");
+    private static final int RED = Color.parseColor("#FF5252");
+    private static final int TXT1 = Color.WHITE;
+    private static final int TXT2 = Color.parseColor("#8B9BB4");
+
+    private static final int TAB_DVR = 0;
+    private static final int TAB_PHOTOS = 1;
+    private static final int TAB_PLATE = 2;
+    private static final int TAB_LIVE = 3;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService bg = Executors.newFixedThreadPool(2);
+
+    private int activeTab = TAB_DVR;
+    private volatile DvrScanner.ScanResult scanResult = new DvrScanner.ScanResult();
+    private DvrTransferServer transferServer;
+    private UpdateManager updateManager;
+    private LiveCameraController liveCam;
+
+    // Top bar views
+    private LinearLayout tabsBar;
+    private TextView tvQrPill;
+    private FrameLayout contentFrame;
+
+    // DVR tab state
+    private boolean filterEvidenceOnly = false;
+    private String selectedDate = "";
+    private DvrScanner.MediaEntry currentVideo = null;
+    private int currentZoomMode = 0; // 0=4Cams, 1=Front(TL), 2=Rear(TR), 3=Left(BL), 4=Right(BR)
+    private float playbackSpeed = 1.0f;
+    private TextureView videoTexture;
+    private MediaPlayer mediaPlayer;
+    private Surface videoSurface;
+    private boolean isDraggingSeek = false;
+    private SeekBar seekBar;
+    private TextView tvVideoMeta, tvTimeInfo, tvVideoEmpty;
+    private Button btnPlayPause, btnSpeed;
+    private LinearLayout zoomBar, dateChipsRow, videoListContainer;
+
+    // Plate tab state
+    private int plateStyle = PlateGenerator.STYLE_MERCOSUL;
+    private String plateText = "ABC1D23";
+    private String plateCity = "GOIANIA - GO";
+
+    // Live camera tab state
+    private TextureView liveTexture;
+    private TextView tvLiveStatus;
+    private List<LiveCameraController.CameraInfo> detectedCams = new ArrayList<LiveCameraController.CameraInfo>();
+    private int selectedCamIdx = 0;
+
+    private final Runnable seekTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer != null && !isDraggingSeek) {
+                try {
+                    if (mediaPlayer.isPlaying()) {
+                        int pos = mediaPlayer.getCurrentPosition();
+                        int dur = Math.max(1, mediaPlayer.getDuration());
+                        if (seekBar != null) {
+                            seekBar.setMax(dur);
+                            seekBar.setProgress(pos);
+                        }
+                        if (tvTimeInfo != null) {
+                            tvTimeInfo.setText(fmtTime(pos) + " / " + fmtTime(dur));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            ui.postDelayed(this, 400);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        updateManager = new UpdateManager(this);
+        plateText = PlateGenerator.readSavedRegisCarPlate();
+        transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
+            @Override public DvrScanner.ScanResult getCurrentScan() { return scanResult; }
+        });
+        liveCam = new LiveCameraController(this, new LiveCameraController.StatusListener() {
+            @Override public void onCameraStatus(final String status, final boolean active) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (tvLiveStatus != null) {
+                            tvLiveStatus.setText(status);
+                            tvLiveStatus.setTextColor(active ? GREEN : AMBER);
+                        }
+                    }
+                });
+            }
+        });
+
+        buildRootUi();
+        requestPermissionsIfNeeded();
+        rescanMediaAsync();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ui.removeCallbacks(seekTicker);
+        ui.post(seekTicker);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ui.removeCallbacks(seekTicker);
+        if (liveCam != null) liveCam.closeCamera();
+        try {
+            if (mediaPlayer != null && mediaPlayer.isPlaying()) mediaPlayer.pause();
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacks(seekTicker);
+        releaseMediaPlayer();
+        if (liveCam != null) liveCam.closeCamera();
+        if (transferServer != null) transferServer.stop();
+        bg.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void requestPermissionsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 23) {
+            List<String> req = new ArrayList<String>();
+            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                req.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            }
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.CAMERA);
+            }
+            if (!req.isEmpty()) {
+                requestPermissions(req.toArray(new String[0]), 360);
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        rescanMediaAsync();
+        if (activeTab == TAB_LIVE) renderActiveTab();
+    }
+
+    // ---- ROOT UI ----
+    private void buildRootUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(16), dp(10), dp(16), dp(10));
+
+        // Top Bar
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+        TextView brand = new TextView(this);
+        brand.setText("REGISCAR 360");
+        brand.setTextColor(ACCENT);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        brand.setTypeface(null, Typeface.BOLD);
+        top.addView(brand);
+
+        tabsBar = new LinearLayout(this);
+        tabsBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        tbLp.leftMargin = dp(14);
+        tbLp.rightMargin = dp(10);
+        tabsBar.setLayoutParams(tbLp);
+        top.addView(tabsBar);
+
+        tvQrPill = makePill("QR Celular", CARD, ACCENT);
+        tvQrPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openQrTransferDialog(); }
+        });
+        top.addView(tvQrPill);
+
+        TextView btnOpen360 = makePill("360° Ao Vivo", ACCENT, BG);
+        addMarginStart(btnOpen360, 6);
+        btnOpen360.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { launchNative360App(); }
+        });
+        top.addView(btnOpen360);
+
+        TextView btnUpdate = makePill("Atualizar", CARD, TXT1);
+        addMarginStart(btnUpdate, 6);
+        btnUpdate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openOtaDialog(); }
+        });
+        top.addView(btnUpdate);
+
+        TextView btnHome = makePill("Home", CARD, TXT2);
+        addMarginStart(btnHome, 6);
+        btnHome.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { finish(); }
+        });
+        top.addView(btnHome);
+
+        root.addView(top);
+
+        contentFrame = new FrameLayout(this);
+        LinearLayout.LayoutParams cfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cfLp.topMargin = dp(10);
+        contentFrame.setLayoutParams(cfLp);
+        root.addView(contentFrame);
+
+        setContentView(root);
+        rebuildTabsBar();
+        renderActiveTab();
+    }
+
+    private void rebuildTabsBar() {
+        tabsBar.removeAllViews();
+        String[] labels = new String[]{"DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            boolean sel = (activeTab == idx);
+            TextView tv = new TextView(this);
+            tv.setText(labels[i]);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tv.setTypeface(null, Typeface.BOLD);
+            tv.setTextColor(sel ? BG : TXT1);
+            tv.setBackground(makeRounded(sel ? ACCENT : CARD, sel ? ACCENT : STROKE, 12, 1));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+            lp.gravity = Gravity.CENTER_VERTICAL;
+            if (i > 0) lp.leftMargin = dp(6);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (activeTab != idx) {
+                        activeTab = idx;
+                        rebuildTabsBar();
+                        renderActiveTab();
+                    }
+                }
+            });
+            tabsBar.addView(tv);
+        }
+    }
+
+    private void renderActiveTab() {
+        releaseMediaPlayer();
+        if (liveCam != null) liveCam.closeCamera();
+        contentFrame.removeAllViews();
+
+        if (activeTab == TAB_DVR) renderDvrTab();
+        else if (activeTab == TAB_PHOTOS) renderPhotosTab();
+        else if (activeTab == TAB_PLATE) renderPlateTab();
+        else renderLiveCameraTab();
+    }
+
+    private void rescanMediaAsync() {
+        bg.execute(new Runnable() {
+            @Override
+            public void run() {
+                final DvrScanner.ScanResult res = DvrScanner.scanAll();
+                scanResult = res;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (selectedDate.isEmpty() && !res.videoDates.isEmpty()) {
+                            selectedDate = res.videoDates.get(0);
+                        }
+                        if (activeTab == TAB_DVR) {
+                            refreshDvrListUi();
+                        } else if (activeTab == TAB_PHOTOS) {
+                            renderPhotosTab();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // ---- TAB 0: DVR VIDEOS + 4-QUADRANT ZOOM PLAYER ----
+    private void renderDvrTab() {
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Left list panel (34%)
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.setPadding(dp(12), dp(12), dp(12), dp(12));
+        left.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.34f));
+
+        // Filter pills row
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+
+        final Button bAll = makeBtn("Todos", !filterEvidenceOnly ? ACCENT : BTN, !filterEvidenceOnly ? BG : TXT1);
+        bAll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        final Button bEv = makeBtn("★ Evidências", filterEvidenceOnly ? AMBER : BTN, filterEvidenceOnly ? BG : AMBER);
+        LinearLayout.LayoutParams evLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f);
+        evLp.leftMargin = dp(6);
+        bEv.setLayoutParams(evLp);
+        Button bScan = makeBtn("↻", BTN, ACCENT);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT);
+        scLp.leftMargin = dp(6);
+        bScan.setLayoutParams(scLp);
+
+        bAll.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                filterEvidenceOnly = false;
+                renderDvrTab();
+            }
+        });
+        bEv.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                filterEvidenceOnly = true;
+                renderDvrTab();
+            }
+        });
+        bScan.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Toast.makeText(MainActivity.this, "Buscando gravações no USB e memória...", Toast.LENGTH_SHORT).show();
+                rescanMediaAsync();
+            }
+        });
+        filterRow.addView(bAll);
+        filterRow.addView(bEv);
+        filterRow.addView(bScan);
+        left.addView(filterRow);
+
+        // Date chips horizontal scroll
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams hsvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        hsvLp.topMargin = dp(8);
+        hsv.setLayoutParams(hsvLp);
+        dateChipsRow = new LinearLayout(this);
+        dateChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        hsv.addView(dateChipsRow);
+        left.addView(hsv);
+
+        // Video list scroll
+        ScrollView sv = new ScrollView(this);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        svLp.topMargin = dp(8);
+        sv.setLayoutParams(svLp);
+        videoListContainer = new LinearLayout(this);
+        videoListContainer.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(videoListContainer);
+        left.addView(sv);
+
+        split.addView(left);
+
+        // Right video player panel (66%)
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setPadding(dp(12), dp(12), dp(12), dp(12));
+        right.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.66f);
+        rLp.leftMargin = dp(12);
+        right.setLayoutParams(rLp);
+
+        // Video header + Quadrant Zoom bar
+        LinearLayout hdrRow = new LinearLayout(this);
+        hdrRow.setOrientation(LinearLayout.HORIZONTAL);
+        hdrRow.setGravity(Gravity.CENTER_VERTICAL);
+        hdrRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+
+        tvVideoMeta = new TextView(this);
+        tvVideoMeta.setText("Selecione uma gravação DVR à esquerda");
+        tvVideoMeta.setTextColor(TXT1);
+        tvVideoMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvVideoMeta.setTypeface(null, Typeface.BOLD);
+        tvVideoMeta.setSingleLine(true);
+        tvVideoMeta.setEllipsize(TextUtils.TruncateAt.END);
+        tvVideoMeta.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdrRow.addView(tvVideoMeta);
+
+        zoomBar = new LinearLayout(this);
+        zoomBar.setOrientation(LinearLayout.HORIZONTAL);
+        hdrRow.addView(zoomBar);
+        rebuildZoomBar();
+        right.addView(hdrRow);
+
+        // Video surface container
+        FrameLayout playerFrame = new FrameLayout(this);
+        playerFrame.setBackground(makeRounded(Color.BLACK, STROKE, 12, 1));
+        LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        pfLp.topMargin = dp(8);
+        pfLp.bottomMargin = dp(8);
+        playerFrame.setLayoutParams(pfLp);
+
+        videoTexture = new TextureView(this);
+        videoTexture.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        videoTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                videoSurface = new Surface(surface);
+                applyQuadrantZoom();
+                if (currentVideo != null) {
+                    startPlayback(currentVideo);
+                }
+            }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { applyQuadrantZoom(); }
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) {
+                releaseMediaPlayer();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+        });
+        playerFrame.addView(videoTexture);
+
+        tvVideoEmpty = new TextView(this);
+        tvVideoEmpty.setText("Player DVR 4 Câmeras\nToque em qualquer vídeo à esquerda para reproduzir e dar zoom nas 4 câmeras");
+        tvVideoEmpty.setTextColor(TXT2);
+        tvVideoEmpty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvVideoEmpty.setGravity(Gravity.CENTER);
+        tvVideoEmpty.setPadding(dp(24), dp(24), dp(24), dp(24));
+        playerFrame.addView(tvVideoEmpty);
+        right.addView(playerFrame);
+
+        // SeekBar + Time
+        LinearLayout seekRow = new LinearLayout(this);
+        seekRow.setOrientation(LinearLayout.HORIZONTAL);
+        seekRow.setGravity(Gravity.CENTER_VERTICAL);
+        seekRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
+
+        seekBar = new SeekBar(this);
+        seekBar.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser && tvTimeInfo != null) {
+                    tvTimeInfo.setText(fmtTime(progress) + " / " + fmtTime(sb.getMax()));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { isDraggingSeek = true; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                isDraggingSeek = false;
+                if (mediaPlayer != null) {
+                    try { mediaPlayer.seekTo(sb.getProgress()); } catch (Exception ignored) {}
+                }
+            }
+        });
+        seekRow.addView(seekBar);
+
+        tvTimeInfo = new TextView(this);
+        tvTimeInfo.setText("00:00 / 00:00");
+        tvTimeInfo.setTextColor(ACCENT);
+        tvTimeInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvTimeInfo.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvTimeInfo.setPadding(dp(8), 0, 0, 0);
+        seekRow.addView(tvTimeInfo);
+        right.addView(seekRow);
+
+        // Playback & Action Controls Row
+        LinearLayout ctrlRow = new LinearLayout(this);
+        ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        crLp.topMargin = dp(4);
+        ctrlRow.setLayoutParams(crLp);
+
+        Button bRew = makeBtn("-10s", BTN, TXT1);
+        bRew.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.8f));
+        bRew.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { seekDelta(-10000); } });
+
+        btnPlayPause = makeBtn("▶", ACCENT, BG);
+        btnPlayPause.setLayoutParams(lpWeight(0.9f, 6));
+        btnPlayPause.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { togglePlayPause(); } });
+
+        Button bFwd = makeBtn("+10s", BTN, TXT1);
+        bFwd.setLayoutParams(lpWeight(0.8f, 6));
+        bFwd.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { seekDelta(10000); } });
+
+        btnSpeed = makeBtn("1x", BTN, ACCENT);
+        btnSpeed.setLayoutParams(lpWeight(0.75f, 6));
+        btnSpeed.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { cyclePlaybackSpeed(); } });
+
+        Button bSnap = makeBtn("Foto", BTN, GREEN);
+        bSnap.setLayoutParams(lpWeight(0.95f, 6));
+        bSnap.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { captureVideoFrameSnapshot(); } });
+
+        Button bProtect = makeBtn("★ Proteger", BTN, AMBER);
+        bProtect.setLayoutParams(lpWeight(1.25f, 6));
+        bProtect.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { protectCurrentVideo(); } });
+
+        Button bDl = makeBtn("Celular QR", BTN, ACCENT);
+        bDl.setLayoutParams(lpWeight(1.25f, 6));
+        bDl.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { openQrTransferDialog(); } });
+
+        ctrlRow.addView(bRew);
+        ctrlRow.addView(btnPlayPause);
+        ctrlRow.addView(bFwd);
+        ctrlRow.addView(btnSpeed);
+        ctrlRow.addView(bSnap);
+        ctrlRow.addView(bProtect);
+        ctrlRow.addView(bDl);
+        right.addView(ctrlRow);
+
+        split.addView(right);
+        contentFrame.addView(split);
+        refreshDvrListUi();
+    }
+
+    private void rebuildZoomBar() {
+        if (zoomBar == null) return;
+        zoomBar.removeAllViews();
+        String[] labels = new String[]{"4 Câm", "Frente", "Trás", "Esq.", "Dir."};
+        for (int i = 0; i < labels.length; i++) {
+            final int mode = i;
+            boolean sel = (currentZoomMode == mode);
+            TextView tv = new TextView(this);
+            tv.setText(labels[i]);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            tv.setTypeface(null, Typeface.BOLD);
+            tv.setTextColor(sel ? BG : TXT1);
+            tv.setPadding(dp(9), dp(5), dp(9), dp(5));
+            tv.setBackground(makeRounded(sel ? ACCENT : BTN, sel ? ACCENT : STROKE, 8, 1));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(4);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    currentZoomMode = mode;
+                    rebuildZoomBar();
+                    applyQuadrantZoom();
+                }
+            });
+            zoomBar.addView(tv);
+        }
+    }
+
+    private void applyQuadrantZoom() {
+        if (videoTexture == null) return;
+        int vw = videoTexture.getWidth();
+        int vh = videoTexture.getHeight();
+        if (vw <= 0 || vh <= 0) return;
+        Matrix m = new Matrix();
+        if (currentZoomMode == 1) { // Top-Left (Front)
+            m.setScale(2f, 2f);
+        } else if (currentZoomMode == 2) { // Top-Right (Rear)
+            m.setScale(2f, 2f);
+            m.postTranslate(-vw, 0f);
+        } else if (currentZoomMode == 3) { // Bottom-Left (Left)
+            m.setScale(2f, 2f);
+            m.postTranslate(0f, -vh);
+        } else if (currentZoomMode == 4) { // Bottom-Right (Right)
+            m.setScale(2f, 2f);
+            m.postTranslate(-vw, -vh);
+        }
+        videoTexture.setTransform(m);
+    }
+
+    private void refreshDvrListUi() {
+        if (dateChipsRow == null || videoListContainer == null) return;
+        dateChipsRow.removeAllViews();
+        videoListContainer.removeAllViews();
+
+        DvrScanner.ScanResult sr = scanResult;
+        if (!filterEvidenceOnly) {
+            for (final String dt : sr.videoDates) {
+                boolean sel = dt.equals(selectedDate);
+                TextView chip = new TextView(this);
+                chip.setText(dt);
+                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                chip.setTypeface(null, Typeface.BOLD);
+                chip.setTextColor(sel ? BG : TXT1);
+                chip.setPadding(dp(10), dp(6), dp(10), dp(6));
+                chip.setBackground(makeRounded(sel ? ACCENT : BTN, sel ? ACCENT : STROKE, 10, 1));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.rightMargin = dp(6);
+                chip.setLayoutParams(lp);
+                chip.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        selectedDate = dt;
+                        refreshDvrListUi();
+                    }
+                });
+                dateChipsRow.addView(chip);
+            }
+        }
+
+        List<DvrScanner.MediaEntry> filtered = new ArrayList<DvrScanner.MediaEntry>();
+        for (DvrScanner.MediaEntry v : sr.videos) {
+            if (filterEvidenceOnly) {
+                if (v.isProtected) filtered.add(v);
+            } else {
+                if (selectedDate.isEmpty() || selectedDate.equals(v.dateFolder)) filtered.add(v);
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            TextView emp = new TextView(this);
+            emp.setText(filterEvidenceOnly
+                    ? "Nenhuma evidência protegida ainda.\nReproduza um vídeo e toque em ★ Proteger para salvá-lo em definitivo."
+                    : "Nenhum vídeo DVR encontrado.\nVerifique se o pendrive (/storage/udisk/ivicar/video) está conectado.");
+            emp.setTextColor(TXT2);
+            emp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            emp.setPadding(dp(8), dp(16), dp(8), dp(8));
+            videoListContainer.addView(emp);
+            return;
+        }
+
+        for (final DvrScanner.MediaEntry item : filtered) {
+            boolean playing = (currentVideo != null && currentVideo.id.equals(item.id));
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            row.setBackground(makeRounded(playing ? Color.parseColor("#0E2D3D") : BTN,
+                    playing ? ACCENT : STROKE, 10, playing ? 2 : 1));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(6);
+            row.setLayoutParams(rlp);
+
+            TextView t1 = new TextView(this);
+            t1.setText((item.isProtected ? "★ " : "") + item.timeLabel + "  •  " + item.getSizeDisplay());
+            t1.setTextColor(playing ? ACCENT : (item.isProtected ? AMBER : TXT1));
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            t1.setTypeface(null, Typeface.BOLD);
+            row.addView(t1);
+
+            TextView t2 = new TextView(this);
+            t2.setText(item.dateFolder + "  •  " + item.name + "  •  " + item.sourceTag);
+            t2.setTextColor(TXT2);
+            t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            t2.setSingleLine(true);
+            t2.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(t2);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    currentVideo = item;
+                    refreshDvrListUi();
+                    startPlayback(item);
+                }
+            });
+            videoListContainer.addView(row);
+        }
+    }
+
+    private void startPlayback(final DvrScanner.MediaEntry entry) {
+        releaseMediaPlayer();
+        if (entry == null || !entry.file.exists()) return;
+        if (tvVideoMeta != null) {
+            tvVideoMeta.setText(entry.dateFolder + " • " + entry.timeLabel + " (" + entry.getSizeDisplay() + ")");
+        }
+        if (tvVideoEmpty != null) tvVideoEmpty.setVisibility(View.GONE);
+        if (videoSurface == null && videoTexture != null && videoTexture.isAvailable()) {
+            videoSurface = new Surface(videoTexture.getSurfaceTexture());
+        }
+        if (videoSurface == null) return;
+
+        try {
+            mediaPlayer = new MediaPlayer();
+            mediaPlayer.setDataSource(entry.file.getAbsolutePath());
+            mediaPlayer.setSurface(videoSurface);
+            mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    applyQuadrantZoom();
+                    applySpeedToPlayer();
+                    mp.start();
+                    if (btnPlayPause != null) btnPlayPause.setText("⏸");
+                    if (seekBar != null) seekBar.setMax(Math.max(1, mp.getDuration()));
+                }
+            });
+            mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(MediaPlayer mp) {
+                    if (btnPlayPause != null) btnPlayPause.setText("▶");
+                }
+            });
+            mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                    Toast.makeText(MainActivity.this, "Erro ao decodificar vídeo (" + what + "/" + extra + ")", Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+            });
+            mediaPlayer.prepareAsync();
+        } catch (Exception e) {
+            Toast.makeText(this, "Falha ao abrir vídeo: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void releaseMediaPlayer() {
+        if (mediaPlayer != null) {
+            try { mediaPlayer.stop(); } catch (Exception ignored) {}
+            try { mediaPlayer.release(); } catch (Exception ignored) {}
+            mediaPlayer = null;
+        }
+    }
+
+    private void togglePlayPause() {
+        if (mediaPlayer == null) {
+            if (currentVideo != null) startPlayback(currentVideo);
+            return;
+        }
+        try {
+            if (mediaPlayer.isPlaying()) {
+                mediaPlayer.pause();
+                if (btnPlayPause != null) btnPlayPause.setText("▶");
+            } else {
+                mediaPlayer.start();
+                if (btnPlayPause != null) btnPlayPause.setText("⏸");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void seekDelta(int deltaMs) {
+        if (mediaPlayer == null) return;
+        try {
+            int pos = Math.max(0, Math.min(mediaPlayer.getDuration(), mediaPlayer.getCurrentPosition() + deltaMs));
+            mediaPlayer.seekTo(pos);
+        } catch (Exception ignored) {}
+    }
+
+    private void cyclePlaybackSpeed() {
+        if (playbackSpeed < 1.5f) playbackSpeed = 2.0f;
+        else if (playbackSpeed < 3.0f) playbackSpeed = 4.0f;
+        else playbackSpeed = 1.0f;
+        if (btnSpeed != null) btnSpeed.setText(((int) playbackSpeed) + "x");
+        applySpeedToPlayer();
+    }
+
+    private void applySpeedToPlayer() {
+        if (mediaPlayer == null || Build.VERSION.SDK_INT < 23) return;
+        try {
+            PlaybackParams pp = mediaPlayer.getPlaybackParams();
+            pp.setSpeed(playbackSpeed);
+            mediaPlayer.setPlaybackParams(pp);
+        } catch (Exception ignored) {}
+    }
+
+    private void captureVideoFrameSnapshot() {
+        if (videoTexture == null || !videoTexture.isAvailable() || currentVideo == null) {
+            Toast.makeText(this, "Reproduza um vídeo primeiro para capturar foto", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Bitmap bmp = videoTexture.getBitmap();
+        if (bmp == null) return;
+        saveBitmapSnapshot(bmp, "dvr_frame");
+    }
+
+    private void saveBitmapSnapshot(Bitmap bmp, String prefix) {
+        try {
+            File dir = DvrScanner.getEvidenceDir();
+            String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            File out = new File(dir, prefix + "_" + ts + ".jpg");
+            FileOutputStream fos = new FileOutputStream(out);
+            bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+            fos.flush();
+            fos.close();
+            bmp.recycle();
+            Toast.makeText(this, "Foto salva em Evidências: " + out.getName(), Toast.LENGTH_LONG).show();
+            rescanMediaAsync();
+        } catch (Exception e) {
+            Toast.makeText(this, "Erro ao salvar foto: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void protectCurrentVideo() {
+        if (currentVideo == null) {
+            Toast.makeText(this, "Selecione um vídeo primeiro", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (currentVideo.isProtected) {
+            Toast.makeText(this, "Este vídeo já está salvo na pasta de Evidências!", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final DvrScanner.MediaEntry target = currentVideo;
+        Toast.makeText(this, "Copiando para Evidências protegidas...", Toast.LENGTH_SHORT).show();
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    final File dst = DvrScanner.copyToEvidence(target);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            Toast.makeText(MainActivity.this, "Protegido com sucesso: " + dst.getName(), Toast.LENGTH_LONG).show();
+                            rescanMediaAsync();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            Toast.makeText(MainActivity.this, "Erro ao proteger vídeo: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ---- TAB 1: PHOTOS GALLERY ----
+    private void renderPhotosTab() {
+        ScrollView sv = new ScrollView(this);
+        sv.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(12), dp(12), dp(12), dp(12));
+        container.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        sv.addView(container);
+
+        List<DvrScanner.MediaEntry> pics = scanResult.photos;
+        TextView hdr = new TextView(this);
+        hdr.setText("FOTOS CAPTURADAS PELO 360° & EVIDÊNCIAS (" + pics.size() + ")");
+        hdr.setTextColor(ACCENT);
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hdr.setTypeface(null, Typeface.BOLD);
+        hdr.setPadding(0, 0, 0, dp(10));
+        container.addView(hdr);
+
+        if (pics.isEmpty()) {
+            TextView emp = new TextView(this);
+            emp.setText("Nenhuma foto encontrada em /sdcard/ivicar/picture ou /sdcard/RegisCar/360_evidencias.\nVocê pode tirar fotos de qualquer gravação DVR na aba anterior ou na aba Câmera Ao Vivo!");
+            emp.setTextColor(TXT2);
+            emp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            container.addView(emp);
+        } else {
+            int cols = 4;
+            int rows = (pics.size() + cols - 1) / cols;
+            for (int r = 0; r < rows; r++) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(185));
+                rlp.bottomMargin = dp(10);
+                row.setLayoutParams(rlp);
+
+                for (int c = 0; c < cols; c++) {
+                    int idx = r * cols + c;
+                    if (idx >= pics.size()) {
+                        View sp = new View(this);
+                        sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+                        row.addView(sp);
+                        continue;
+                    }
+                    final DvrScanner.MediaEntry pic = pics.get(idx);
+                    LinearLayout tile = new LinearLayout(this);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    tile.setBackground(makeRounded(BTN, pic.isProtected ? AMBER : STROKE, 12, 1));
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (c > 0) tlp.leftMargin = dp(10);
+                    tile.setLayoutParams(tlp);
+
+                    ImageView iv = new ImageView(this);
+                    iv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = 2;
+                    Bitmap b = BitmapFactory.decodeFile(pic.file.getAbsolutePath(), opts);
+                    if (b != null) iv.setImageBitmap(b);
+                    tile.addView(iv);
+
+                    TextView lbl = new TextView(this);
+                    lbl.setText(pic.dateFolder + " • " + pic.timeLabel);
+                    lbl.setTextColor(TXT1);
+                    lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                    lbl.setPadding(0, dp(6), 0, 0);
+                    lbl.setSingleLine(true);
+                    tile.addView(lbl);
+
+                    tile.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { openPhotoFullscreen(pic); }
+                    });
+                    row.addView(tile);
+                }
+                container.addView(row);
+            }
+        }
+        contentFrame.addView(sv);
+    }
+
+    private void openPhotoFullscreen(final DvrScanner.MediaEntry pic) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(BG);
+        box.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+        ImageView iv = new ImageView(this);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        Bitmap b = BitmapFactory.decodeFile(pic.file.getAbsolutePath());
+        if (b != null) iv.setImageBitmap(b);
+        box.addView(iv);
+
+        new AlertDialog.Builder(this)
+                .setTitle(pic.dateFolder + " • " + pic.timeLabel + " (" + pic.getSizeDisplay() + ")")
+                .setView(box)
+                .setPositiveButton("Baixar no Celular (QR)", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { openQrTransferDialog(); }
+                })
+                .setNeutralButton("Excluir", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        if (pic.file.delete()) {
+                            Toast.makeText(MainActivity.this, "Foto excluída", Toast.LENGTH_SHORT).show();
+                            rescanMediaAsync();
+                        }
+                    }
+                })
+                .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    // ---- TAB 2: 3D LICENSE PLATE EDITOR ----
+    private void renderPlateTab() {
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Left: Live visual preview
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.setGravity(Gravity.CENTER);
+        left.setPadding(dp(20), dp(20), dp(20), dp(20));
+        left.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        TextView pTitle = new TextView(this);
+        pTitle.setText("PRÉVIA DA PLACA NO CARRO 3D DO 360°");
+        pTitle.setTextColor(ACCENT);
+        pTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pTitle.setTypeface(null, Typeface.BOLD);
+        pTitle.setPadding(0, 0, 0, dp(16));
+        left.addView(pTitle);
+
+        final ImageView ivBanner = new ImageView(this);
+        ivBanner.setLayoutParams(new LinearLayout.LayoutParams(dp(440), dp(148)));
+        ivBanner.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        left.addView(ivBanner);
+
+        TextView pInfo = new TextView(this);
+        pInfo.setText("Salva exatamente na proporção UV usada pelo 360 Panoramic\n(/sdcard/3603D/plate.jpg) com backup automático da original.");
+        pInfo.setTextColor(TXT2);
+        pInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pInfo.setGravity(Gravity.CENTER);
+        pInfo.setPadding(0, dp(18), 0, 0);
+        left.addView(pInfo);
+        split.addView(left);
+
+        // Right: Controls
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setPadding(dp(20), dp(18), dp(20), dp(18));
+        right.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        rLp.leftMargin = dp(12);
+        right.setLayoutParams(rLp);
+
+        TextView lbl1 = new TextView(this);
+        lbl1.setText("DIGITE A PLACA DO SEU CARRO");
+        lbl1.setTextColor(TXT2);
+        lbl1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lbl1.setTypeface(null, Typeface.BOLD);
+        right.addView(lbl1);
+
+        final EditText edPlate = new EditText(this);
+        edPlate.setText(plateText);
+        edPlate.setHint("Ex: ABC1D23");
+        edPlate.setTextColor(TXT1);
+        edPlate.setHintTextColor(TXT2);
+        edPlate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        edPlate.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        edPlate.setSingleLine(true);
+        edPlate.setPadding(dp(14), dp(10), dp(14), dp(10));
+        edPlate.setBackground(makeRounded(BG, ACCENT, 10, 1));
+        LinearLayout.LayoutParams epLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        epLp.topMargin = dp(6);
+        epLp.bottomMargin = dp(12);
+        edPlate.setLayoutParams(epLp);
+        right.addView(edPlate);
+
+        TextView lbl2 = new TextView(this);
+        lbl2.setText("CIDADE - UF (OPCIONAL PARA PLACA CINZA)");
+        lbl2.setTextColor(TXT2);
+        lbl2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lbl2.setTypeface(null, Typeface.BOLD);
+        right.addView(lbl2);
+
+        final EditText edCity = new EditText(this);
+        edCity.setText(plateCity);
+        edCity.setHint("Ex: GOIANIA - GO");
+        edCity.setTextColor(TXT1);
+        edCity.setHintTextColor(TXT2);
+        edCity.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        edCity.setSingleLine(true);
+        edCity.setPadding(dp(12), dp(8), dp(12), dp(8));
+        edCity.setBackground(makeRounded(BG, STROKE, 10, 1));
+        LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ecLp.topMargin = dp(6);
+        ecLp.bottomMargin = dp(14);
+        edCity.setLayoutParams(ecLp);
+        right.addView(edCity);
+
+        // Style toggle buttons
+        LinearLayout stRow = new LinearLayout(this);
+        stRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        stLp.bottomMargin = dp(16);
+        stRow.setLayoutParams(stLp);
+
+        final Button bMerc = makeBtn("Mercosul Brasil", plateStyle == PlateGenerator.STYLE_MERCOSUL ? ACCENT : BTN,
+                plateStyle == PlateGenerator.STYLE_MERCOSUL ? BG : TXT1);
+        bMerc.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        final Button bClas = makeBtn("Cinza Clássica", plateStyle == PlateGenerator.STYLE_CLASSIC ? ACCENT : BTN,
+                plateStyle == PlateGenerator.STYLE_CLASSIC ? BG : TXT1);
+        bClas.setLayoutParams(lpWeight(1f, 8));
+        stRow.addView(bMerc);
+        stRow.addView(bClas);
+        right.addView(stRow);
+
+        final Runnable updatePreview = new Runnable() {
+            @Override public void run() {
+                plateText = edPlate.getText().toString();
+                plateCity = edCity.getText().toString();
+                Bitmap bmp = PlateGenerator.renderPlateBanner(plateText, plateCity, plateStyle, 660, 220);
+                ivBanner.setImageBitmap(bmp);
+                bMerc.setBackground(makeRounded(plateStyle == PlateGenerator.STYLE_MERCOSUL ? ACCENT : BTN, STROKE, 10, 1));
+                bMerc.setTextColor(plateStyle == PlateGenerator.STYLE_MERCOSUL ? BG : TXT1);
+                bClas.setBackground(makeRounded(plateStyle == PlateGenerator.STYLE_CLASSIC ? ACCENT : BTN, STROKE, 10, 1));
+                bClas.setTextColor(plateStyle == PlateGenerator.STYLE_CLASSIC ? BG : TXT1);
+            }
+        };
+        updatePreview.run();
+
+        bMerc.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { plateStyle = PlateGenerator.STYLE_MERCOSUL; updatePreview.run(); }
+        });
+        bClas.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { plateStyle = PlateGenerator.STYLE_CLASSIC; updatePreview.run(); }
+        });
+
+        TextWatcher tw = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { updatePreview.run(); }
+            @Override public void afterTextChanged(Editable s) {}
+        };
+        edPlate.addTextChangedListener(tw);
+        edCity.addTextChangedListener(tw);
+
+        Button bApply = makeBtn("Aplicar Placa no 360 Panoramic", GREEN, BG);
+        LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        apLp.bottomMargin = dp(10);
+        bApply.setLayoutParams(apLp);
+        bApply.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    PlateGenerator.saveToAvm360(edPlate.getText().toString(), edCity.getText().toString(), plateStyle);
+                    Toast.makeText(MainActivity.this, "Placa aplicada em /sdcard/3603D/plate.jpg! Abra o 360° para conferir.", Toast.LENGTH_LONG).show();
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Erro ao salvar placa: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        right.addView(bApply);
+
+        LinearLayout botRow = new LinearLayout(this);
+        botRow.setOrientation(LinearLayout.HORIZONTAL);
+        botRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+
+        Button bRestore = makeBtn("Restaurar Original", BTN, AMBER);
+        bRestore.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bRestore.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (PlateGenerator.restoreOriginalPlate()) {
+                    Toast.makeText(MainActivity.this, "Placa original restaurada!", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "Nenhum backup de placa original encontrado ainda.", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+
+        Button bTest360 = makeBtn("Abrir 360° Agora", BTN, ACCENT);
+        bTest360.setLayoutParams(lpWeight(1f, 8));
+        bTest360.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { launchNative360App(); }
+        });
+        botRow.addView(bRestore);
+        botRow.addView(bTest360);
+        right.addView(botRow);
+
+        split.addView(right);
+        contentFrame.addView(split);
+    }
+
+    // ---- TAB 3: LIVE CAMERA2 PROBE & VIEWER ----
+    private void renderLiveCameraTab() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(12), dp(12), dp(12), dp(12));
+        root.setBackground(makeRounded(CARD, STROKE, 16, 1));
+        root.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        detectedCams = liveCam.enumerateCameras();
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+
+        tvLiveStatus = new TextView(this);
+        tvLiveStatus.setText("Câmeras detectadas pelo Android Camera2: " + detectedCams.size());
+        tvLiveStatus.setTextColor(ACCENT);
+        tvLiveStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvLiveStatus.setTypeface(null, Typeface.BOLD);
+        tvLiveStatus.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(tvLiveStatus);
+
+        for (int i = 0; i < detectedCams.size(); i++) {
+            final int idx = i;
+            final LiveCameraController.CameraInfo ci = detectedCams.get(i);
+            boolean sel = (idx == selectedCamIdx);
+            TextView pill = makePill("Câm #" + ci.id, sel ? ACCENT : BTN, sel ? BG : TXT1);
+            addMarginStart(pill, 6);
+            pill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    selectedCamIdx = idx;
+                    if (liveTexture != null && liveTexture.isAvailable()) {
+                        liveCam.openCamera(ci, liveTexture);
+                    }
+                }
+            });
+            bar.addView(pill);
+        }
+
+        TextView btnSnap = makePill("Capturar Foto", BTN, GREEN);
+        addMarginStart(btnSnap, 8);
+        btnSnap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (liveTexture != null && liveTexture.isAvailable()) {
+                    Bitmap b = liveTexture.getBitmap();
+                    if (b != null) saveBitmapSnapshot(b, "cam_live");
+                }
+            }
+        });
+        bar.addView(btnSnap);
+
+        TextView btnNative = makePill("Abrir 360° Nativo", ACCENT, BG);
+        addMarginStart(btnNative, 6);
+        btnNative.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { launchNative360App(); }
+        });
+        bar.addView(btnNative);
+        root.addView(bar);
+
+        FrameLayout camBox = new FrameLayout(this);
+        camBox.setBackground(makeRounded(Color.BLACK, STROKE, 12, 1));
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        cbLp.topMargin = dp(8);
+        camBox.setLayoutParams(cbLp);
+
+        liveTexture = new TextureView(this);
+        liveTexture.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        liveTexture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                if (!detectedCams.isEmpty()) {
+                    int idx = Math.min(selectedCamIdx, detectedCams.size() - 1);
+                    liveCam.openCamera(detectedCams.get(idx), liveTexture);
+                } else if (tvLiveStatus != null) {
+                    tvLiveStatus.setText("Nenhuma câmera exposta via Camera2 — use 'Abrir 360° Nativo' (chip TP2850 dedicado)");
+                    tvLiveStatus.setTextColor(AMBER);
+                }
+            }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) {
+                liveCam.closeCamera();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+        });
+        camBox.addView(liveTexture);
+
+        if (detectedCams.isEmpty()) {
+            TextView info = new TextView(this);
+            info.setText("O hardware desta central mantém as 4 câmeras AHD reservadas ao serviço 360 Panoramic.\nToque em 'Abrir 360° Nativo' acima para visualização 3D ao vivo, ou use a aba 'DVR Vídeos' para assistir e baixar todas as gravações.");
+            info.setTextColor(TXT2);
+            info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            info.setGravity(Gravity.CENTER);
+            info.setPadding(dp(24), dp(24), dp(24), dp(24));
+            camBox.addView(info);
+        }
+
+        root.addView(camBox);
+        contentFrame.addView(root);
+    }
+
+    // ---- QR TRANSFER SERVER DIALOG ----
+    private void refreshQrPill() {
+        if (tvQrPill == null) return;
+        boolean on = transferServer != null && transferServer.isRunning();
+        tvQrPill.setText(on ? "QR • ON" : "QR Celular");
+        tvQrPill.setTextColor(on ? GREEN : ACCENT);
+        tvQrPill.setBackground(makeRounded(on ? Color.parseColor("#0F2D24") : CARD, on ? GREEN : STROKE, 14, 1));
+    }
+
+    private void openQrTransferDialog() {
+        if (!transferServer.isRunning()) {
+            if (!transferServer.start()) {
+                Toast.makeText(this, "Erro ao abrir servidor na porta " + DvrTransferServer.PORT, Toast.LENGTH_LONG).show();
+                return;
+            }
+            refreshQrPill();
+        }
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setGravity(Gravity.CENTER_VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(18));
+        root.setBackgroundColor(BG);
+
+        LinearLayout qrBox = new LinearLayout(this);
+        qrBox.setPadding(dp(12), dp(12), dp(12), dp(12));
+        qrBox.setBackground(makeRounded(Color.WHITE, ACCENT, 16, 2));
+        final ImageView ivQr = new ImageView(this);
+        ivQr.setLayoutParams(new LinearLayout.LayoutParams(dp(240), dp(240)));
+        qrBox.addView(ivQr);
+        root.addView(qrBox);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clp.leftMargin = dp(20);
+        col.setLayoutParams(clp);
+
+        TextView bdg = new TextView(this);
+        bdg.setText("BAIXAR VÍDEOS E FOTOS NO CELULAR");
+        bdg.setTextColor(ACCENT);
+        bdg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        bdg.setTypeface(null, Typeface.BOLD);
+        col.addView(bdg);
+
+        TextView ttl = new TextView(this);
+        ttl.setText("Escaneie o QR Code com o celular");
+        ttl.setTextColor(TXT1);
+        ttl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        ttl.setTypeface(null, Typeface.BOLD);
+        ttl.setPadding(0, dp(4), 0, dp(8));
+        col.addView(ttl);
+
+        TextView desc = new TextView(this);
+        desc.setText("1. Conecte o celular no mesmo Wi-Fi ou Hotspot da central.\n"
+                + "2. Aponte a câmera para o QR Code ao lado (não precisa instalar app).\n"
+                + "3. Baixe qualquer vídeo DVR do pendrive, evidências protegidas ou fotos direto para a galeria do seu celular!");
+        desc.setTextColor(TXT2);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        col.addView(desc);
+
+        final TextView tvUrl = new TextView(this);
+        tvUrl.setTextColor(ACCENT);
+        tvUrl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvUrl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvUrl.setPadding(dp(12), dp(8), dp(12), dp(8));
+        tvUrl.setBackground(makeRounded(CARD, STROKE, 10, 1));
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ulp.topMargin = dp(10);
+        tvUrl.setLayoutParams(ulp);
+        col.addView(tvUrl);
+
+        final TextView tvSt = new TextView(this);
+        tvSt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSt.setTypeface(null, Typeface.BOLD);
+        tvSt.setPadding(0, dp(8), 0, dp(12));
+        col.addView(tvSt);
+
+        LinearLayout br = new LinearLayout(this);
+        br.setOrientation(LinearLayout.HORIZONTAL);
+        br.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        Button bPin = makeBtn("Novo PIN", BTN, TXT1);
+        bPin.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        final Button bTog = makeBtn("Desligar Servidor", Color.parseColor("#2A1218"), RED);
+        bTog.setLayoutParams(lpWeight(1f, 8));
+        br.addView(bPin);
+        br.addView(bTog);
+        col.addView(br);
+        root.addView(col);
+
+        final Runnable refresh = new Runnable() {
+            @Override public void run() {
+                boolean on = transferServer.isRunning();
+                String url = transferServer.getAccessUrl();
+                tvUrl.setText(on ? url : "Servidor desligado");
+                if (on) {
+                    ivQr.setImageBitmap(QrCodeGenerator.generateQrBitmap(url, dp(240)));
+                    ivQr.setAlpha(1f);
+                    tvSt.setText("● Ativo na porta " + DvrTransferServer.PORT
+                            + " • " + scanResult.videos.size() + " vídeos • " + scanResult.photos.size() + " fotos"
+                            + " • Downloads: " + transferServer.getDownloadCount());
+                    tvSt.setTextColor(GREEN);
+                    bTog.setText("Desligar Servidor");
+                } else {
+                    ivQr.setAlpha(0.25f);
+                    tvSt.setText("○ Servidor desligado");
+                    tvSt.setTextColor(TXT2);
+                    bTog.setText("Ligar Servidor");
+                }
+                refreshQrPill();
+            }
+        };
+        refresh.run();
+
+        bPin.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                transferServer.regeneratePin();
+                if (!transferServer.isRunning()) transferServer.start();
+                refresh.run();
+            }
+        });
+        bTog.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (transferServer.isRunning()) transferServer.stop(); else transferServer.start();
+                refresh.run();
+            }
+        });
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setView(root)
+                .setPositiveButton("Manter Ativo e Fechar", null)
+                .create();
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setLayout(
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.78f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    // ---- LAUNCH NATIVE 360 PANORAMIC ----
+    private void launchNative360App() {
+        String[] pkgs = new String[]{"com.ivicar.avm", "com.nwd.preview360"};
+        for (String p : pkgs) {
+            try {
+                Intent i = getPackageManager().getLaunchIntentForPackage(p);
+                if (i != null) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
+        Toast.makeText(this, "App 360 Panoramic (com.ivicar.avm) não instalado neste dispositivo", Toast.LENGTH_LONG).show();
+    }
+
+    // ---- GITHUB OTA DIALOG ----
+    private void openOtaDialog() {
+        Toast.makeText(this, "Verificando atualizações no GitHub...", Toast.LENGTH_SHORT).show();
+        bg.execute(new Runnable() {
+            @Override public void run() {
+                final List<UpdateManager.ReleaseInfo> rels = updateManager.fetchReleases();
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (rels.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "Versão atual: v" + updateManager.getInstalledVersionName() + " (nenhuma release encontrada)", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        String[] items = new String[rels.size()];
+                        for (int i = 0; i < rels.size(); i++) {
+                            UpdateManager.ReleaseInfo r = rels.get(i);
+                            String tag = r.compareToCurrent > 0 ? " [NOVA]" : (r.compareToCurrent == 0 ? " [INSTALADA]" : " [ANTERIOR]");
+                            items[i] = r.tagName + tag + " — " + r.publishedAt;
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Atualizações RegisCar 360 (Atual: v" + updateManager.getInstalledVersionName() + ")")
+                                .setItems(items, new DialogInterface.OnClickListener() {
+                                    @Override public void onClick(DialogInterface d, int which) {
+                                        final UpdateManager.ReleaseInfo chosen = rels.get(which);
+                                        Toast.makeText(MainActivity.this, "Baixando " + chosen.tagName + "...", Toast.LENGTH_SHORT).show();
+                                        bg.execute(new Runnable() {
+                                            @Override public void run() {
+                                                final File apk = updateManager.downloadApk(chosen, null);
+                                                ui.post(new Runnable() {
+                                                    @Override public void run() {
+                                                        if (apk != null) updateManager.launchInstaller(apk);
+                                                        else Toast.makeText(MainActivity.this, "Falha no download do APK", Toast.LENGTH_LONG).show();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                })
+                                .setNegativeButton("Fechar", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    // ---- HELPERS ----
+    private String fmtTime(int ms) {
+        int sec = Math.max(0, ms / 1000);
+        int m = sec / 60;
+        int s = sec % 60;
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    private TextView makePill(String text, int bg, int fg) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(fg);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        tv.setBackground(makeRounded(bg, STROKE, 14, 1));
+        return tv;
+    }
+
+    private Button makeBtn(String text, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(fg);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        b.setBackground(makeRounded(bg, STROKE, 10, 1));
+        return b;
+    }
+
+    private GradientDrawable makeRounded(int fill, int stroke, int radDp, int strokeDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fill);
+        gd.setCornerRadius(dp(radDp));
+        if (strokeDp > 0) gd.setStroke(dp(strokeDp), stroke);
+        return gd;
+    }
+
+    private LinearLayout.LayoutParams lpWeight(float w, int leftMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, w);
+        lp.leftMargin = dp(leftMarginDp);
+        return lp;
+    }
+
+    private void addMarginStart(View v, int dpVal) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(dpVal);
+        v.setLayoutParams(lp);
+    }
+
+    private int dp(int val) { return Math.round(val * getResources().getDisplayMetrics().density); }
+}
