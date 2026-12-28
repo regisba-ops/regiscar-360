@@ -28,6 +28,8 @@ public class StitchConfig {
     public int quadPreset = 0;
     public boolean mirrorRear = true;
     public boolean flipVertical = false;
+    public boolean autoOpenOnReverse = true;   // Auto-open RegisCar 360 on K4811 reverse gear (R)
+    public int reverseExitFrontSec = 0;        // 0 = exit immediately when leaving R, 5 = show Front camera 5s then exit
 
     public float fisheyeK1 = 0.36f;       // Radial fisheye undistortion strength (0.0 .. 0.75)
     public float ipmScale = 1.00f;        // Bird's-Eye IPM projection zoom (0.60 .. 1.60)
@@ -45,6 +47,8 @@ public class StitchConfig {
             c.quadPreset = sp.getInt("quadPreset", 0);
             c.mirrorRear = sp.getBoolean("mirrorRear", true);
             c.flipVertical = sp.getBoolean("flipVertical", false);
+            c.autoOpenOnReverse = sp.getBoolean("autoOpenOnReverse", true);
+            c.reverseExitFrontSec = sp.getInt("reverseExitFrontSec", 0);
             c.fisheyeK1 = sp.getFloat("fisheyeK1", 0.36f);
             c.ipmScale = sp.getFloat("ipmScale", 1.00f);
             c.seamBlend = sp.getFloat("seamBlend", 0.16f);
@@ -64,6 +68,8 @@ public class StitchConfig {
                     .putInt("quadPreset", quadPreset)
                     .putBoolean("mirrorRear", mirrorRear)
                     .putBoolean("flipVertical", flipVertical)
+                    .putBoolean("autoOpenOnReverse", autoOpenOnReverse)
+                    .putInt("reverseExitFrontSec", reverseExitFrontSec)
                     .putFloat("fisheyeK1", fisheyeK1)
                     .putFloat("ipmScale", ipmScale)
                     .putFloat("seamBlend", seamBlend)
@@ -71,6 +77,19 @@ public class StitchConfig {
                     .putFloat("exposureGain", exposureGain)
                     .putFloat("cropMargin", cropMargin)
                     .apply();
+            syncReverseFlagFile(autoOpenOnReverse);
+        } catch (Exception ignored) {}
+    }
+
+    /** Writes a tiny shared flag file so RegisCar Launcher (always running as Home) knows whether to launch RegisCar 360 on Reverse! */
+    public static void syncReverseFlagFile(boolean enabled) {
+        try {
+            java.io.File dir = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "RegisCar");
+            if (!dir.exists()) dir.mkdirs();
+            java.io.File f = new java.io.File(dir, "reverse_360.flag");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos.write((enabled ? "1" : "0").getBytes("UTF-8"));
+            fos.close();
         } catch (Exception ignored) {}
     }
 

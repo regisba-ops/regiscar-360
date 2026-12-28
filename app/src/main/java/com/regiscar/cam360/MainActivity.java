@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -95,10 +96,24 @@ public class MainActivity extends Activity {
     private FrameLayout calibDrawerHolder;
     private TextView tv360CarHud;
     private TextView tv360FeedBadge;
+    private TextView tv360ReverseBanner;
     private String lastFeedBadgeText = "Conectando câmeras 360°...";
     private boolean lastFeedBadgeLive = false;
     private int selected360CamIdx = 0;
     private boolean autoFallbackTriedAvm = false;
+    private boolean inReverseMode = false;
+    private boolean openedByReverse = false;
+    private ReverseGearReceiver reverseReceiver;
+    private final Runnable reverseExitTask = new Runnable() {
+        @Override public void run() {
+            inReverseMode = false;
+            updateReverseBannerUi(null);
+            if (openedByReverse) {
+                openedByReverse = false;
+                moveTaskToBack(true);
+            }
+        }
+    };
     private final Runnable avmAutoTimeoutTask = new Runnable() {
         @Override public void run() {
             if (activeTab == TAB_360 && stitchConfig != null
@@ -172,6 +187,7 @@ public class MainActivity extends Activity {
 
         updateManager = new UpdateManager(this);
         stitchConfig = StitchConfig.load(this);
+        StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse);
         plateText = PlateGenerator.readSavedRegisCarPlate();
         activeCarProfile = CarProfileSync.loadActiveCarProfile();
         transferServer = new DvrTransferServer(new DvrTransferServer.DataDelegate() {
@@ -259,8 +275,112 @@ public class MainActivity extends Activity {
         });
 
         buildRootUi();
+        registerReverseReceiver();
+        handleReverseIntentIfPresent(getIntent());
         requestPermissionsIfNeeded();
         rescanMediaAsync();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleReverseIntentIfPresent(intent);
+    }
+
+    private void registerReverseReceiver() {
+        try {
+            reverseReceiver = new ReverseGearReceiver(new ReverseGearReceiver.ReverseCallback() {
+                @Override public void onReverseStateChanged(final boolean engaged) {
+                    ui.post(new Runnable() {
+                        @Override public void run() { applyReverseGearState(engaged); }
+                    });
+                }
+
+                @Override public void onTurnSignalChanged(final int signalState) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (inReverseMode || activeTab != TAB_360) return;
+                            if (signalState == 1) {
+                                active360ViewMode = Car3DGlView.VIEW_LEFT;
+                                if (car3dView != null) car3dView.setViewMode(active360ViewMode);
+                                rebuild360BottomDock();
+                                update360HudLabel();
+                            } else if (signalState == 2) {
+                                active360ViewMode = Car3DGlView.VIEW_RIGHT;
+                                if (car3dView != null) car3dView.setViewMode(active360ViewMode);
+                                rebuild360BottomDock();
+                                update360HudLabel();
+                            } else if (signalState == 3) {
+                                hazardLights360 = true;
+                                if (car3dView != null) car3dView.setHazardLights(true);
+                                rebuild360BottomDock();
+                            }
+                        }
+                    });
+                }
+            });
+            IntentFilter f = new IntentFilter();
+            f.addAction(ReverseGearReceiver.ACTION_NWD_BACKCAR);
+            f.addAction(ReverseGearReceiver.ACTION_NWD_LIGHTSIGNALS);
+            f.addAction(ReverseGearReceiver.ACTION_CAN_360);
+            f.addAction(ReverseGearReceiver.ACTION_TEST_REVERSE);
+            f.addAction(ReverseGearReceiver.ACTION_REVERSE_EXIT);
+            registerReceiver(reverseReceiver, f);
+        } catch (Exception ignored) {}
+    }
+
+    private void handleReverseIntentIfPresent(Intent intent) {
+        if (intent == null) return;
+        if (intent.getBooleanExtra(ReverseGearReceiver.EXTRA_REVERSE_TRIGGER, false)) {
+            openedByReverse = true;
+            applyReverseGearState(true);
+        } else if (intent.getBooleanExtra(ReverseGearReceiver.EXTRA_REVERSE_EXIT, false)) {
+            applyReverseGearState(false);
+        }
+    }
+
+    private void applyReverseGearState(boolean engaged) {
+        ui.removeCallbacks(reverseExitTask);
+        if (engaged) {
+            inReverseMode = true;
+            // Politely tell OEM 360 window to close if it popped up
+            try { sendBroadcast(new Intent(ReverseGearReceiver.ACTION_NWD_360_OUT)); } catch (Exception ignored) {}
+            if (activeTab != TAB_360) {
+                activeTab = TAB_360;
+                rebuildTabsBar();
+                renderActiveTab();
+            }
+            active360ViewMode = Car3DGlView.VIEW_REAR;
+            if (car3dView != null) car3dView.setViewMode(Car3DGlView.VIEW_REAR);
+            if (calibDrawerOpen) toggleCalibDrawer();
+            rebuild360BottomDock();
+            update360HudLabel();
+            updateReverseBannerUi("● MARCHA RÉ (R) — CÂMERA TRASEIRA + 360°");
+        } else {
+            if (!inReverseMode && !openedByReverse) return;
+            inReverseMode = false;
+            if (stitchConfig != null && stitchConfig.reverseExitFrontSec > 0 && activeTab == TAB_360) {
+                active360ViewMode = Car3DGlView.VIEW_FRONT;
+                if (car3dView != null) car3dView.setViewMode(Car3DGlView.VIEW_FRONT);
+                rebuild360BottomDock();
+                update360HudLabel();
+                updateReverseBannerUi("⬆ CÂMERA FRONTAL (" + stitchConfig.reverseExitFrontSec + "s) • SAINDO DA RÉ...");
+                ui.postDelayed(reverseExitTask, stitchConfig.reverseExitFrontSec * 1000L);
+            } else {
+                reverseExitTask.run();
+            }
+        }
+    }
+
+    private void updateReverseBannerUi(String msg) {
+        if (tv360ReverseBanner == null) return;
+        if (TextUtils.isEmpty(msg)) {
+            tv360ReverseBanner.setVisibility(View.GONE);
+        } else {
+            tv360ReverseBanner.setText(msg);
+            tv360ReverseBanner.setVisibility(View.VISIBLE);
+        }
     }
 
     @Override
@@ -301,6 +421,11 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(seekTicker);
         ui.removeCallbacks(avmAutoTimeoutTask);
+        ui.removeCallbacks(reverseExitTask);
+        if (reverseReceiver != null) {
+            try { unregisterReceiver(reverseReceiver); } catch (Exception ignored) {}
+            reverseReceiver = null;
+        }
         stopBg360Feed();
         releaseMediaPlayer();
         if (liveCam != null) liveCam.closeCamera();
@@ -553,6 +678,21 @@ public class MainActivity extends Activity {
         });
         stage.addView(tv360CarHud);
         update360HudLabel();
+
+        // Top-Center Glowing Reverse Gear (R) Active Banner
+        tv360ReverseBanner = new TextView(this);
+        tv360ReverseBanner.setTextColor(TXT1);
+        tv360ReverseBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv360ReverseBanner.setTypeface(null, Typeface.BOLD);
+        tv360ReverseBanner.setPadding(dp(14), dp(6), dp(14), dp(6));
+        tv360ReverseBanner.setBackground(makeRounded(Color.parseColor("#E6C62828"), Color.parseColor("#FF8A80"), 12, 2));
+        FrameLayout.LayoutParams rbLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        rbLp.topMargin = dp(10);
+        tv360ReverseBanner.setLayoutParams(rbLp);
+        tv360ReverseBanner.setVisibility(inReverseMode ? View.VISIBLE : View.GONE);
+        if (inReverseMode) tv360ReverseBanner.setText("● MARCHA RÉ (R) — CÂMERA TRASEIRA + 360°");
+        stage.addView(tv360ReverseBanner);
 
         // Compact Steering Angle Simulator Pill (bottom-right of 3D stage)
         LinearLayout steerBox = new LinearLayout(this);
@@ -974,6 +1114,62 @@ public class MainActivity extends Activity {
         foot.addView(bQuad);
         foot.addView(bReset);
         col.addView(foot);
+
+        // Reverse Gear Automation (K4811 ACTION_BACKCAR_STATE_CHANGE)
+        TextView lblRev = new TextView(this);
+        lblRev.setText("ACIONAMENTO AUTOMÁTICO PELA MARCHA RÉ (K4811)");
+        lblRev.setTextColor(AMBER);
+        lblRev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        lblRev.setTypeface(null, Typeface.BOLD);
+        lblRev.setPadding(0, dp(10), 0, dp(4));
+        col.addView(lblRev);
+
+        LinearLayout revRow = new LinearLayout(this);
+        revRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        revRow.setLayoutParams(rvLp);
+
+        Button bRevOn = makeBtn(stitchConfig.autoOpenOnReverse ? "Abrir na Ré: ON" : "Abrir na Ré: OFF",
+                stitchConfig.autoOpenOnReverse ? GREEN : BTN, stitchConfig.autoOpenOnReverse ? BG : TXT1);
+        bRevOn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bRevOn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bRevOn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.autoOpenOnReverse = !stitchConfig.autoOpenOnReverse;
+                stitchConfig.save(MainActivity.this);
+                rebuildCalibDrawer();
+                Toast.makeText(MainActivity.this,
+                        stitchConfig.autoOpenOnReverse ? "RegisCar 360 abrirá automaticamente na Ré!" : "Abertura automática na Ré desativada",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        Button bRevFront = makeBtn(stitchConfig.reverseExitFrontSec > 0 ? "Sair Ré: Frente 5s" : "Sair Ré: Voltar Já",
+                BTN, ACCENT);
+        bRevFront.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bRevFront.setLayoutParams(lpWeight(1.1f, 5));
+        bRevFront.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.reverseExitFrontSec = (stitchConfig.reverseExitFrontSec > 0) ? 0 : 5;
+                stitchConfig.save(MainActivity.this);
+                rebuildCalibDrawer();
+            }
+        });
+
+        Button bRevTest = makeBtn("Testar Ré", Color.parseColor("#3B161A"), RED);
+        bRevTest.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bRevTest.setLayoutParams(lpWeight(0.8f, 5));
+        bRevTest.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openedByReverse = false;
+                applyReverseGearState(!inReverseMode);
+            }
+        });
+
+        revRow.addView(bRevOn);
+        revRow.addView(bRevFront);
+        revRow.addView(bRevTest);
+        col.addView(revRow);
 
         sv.addView(col);
         calibDrawerHolder.addView(sv);
