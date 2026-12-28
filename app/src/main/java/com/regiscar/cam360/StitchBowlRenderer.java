@@ -46,6 +46,116 @@ public class StitchBowlRenderer {
             "  gl_Position = uMVP * vec4(p, 1.0);\n" +
             "}\n";
 
+    // Flat 2D Orthographic Calibration Plane vertex shader (1:1 exact worldX/worldY <-> screen pixels)
+    private static final String CALIB_PLANE_VERT =
+            "uniform vec2 uWorldSpan;\n" +
+            "attribute vec2 aPos;\n" +
+            "varying vec3 vWorld;\n" +
+            "void main() {\n" +
+            "  vWorld = vec3(aPos.x * uWorldSpan.x, 0.0, -aPos.y * uWorldSpan.y);\n" +
+            "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
+            "}\n";
+
+    // 4-Corner Projective Homography Image Stitching shader (each camera mapped by its 4 X/Y corner handles!)
+    private static String makeQuadHomographyFrag(boolean isOes) {
+        String ext = isOes ? "#extension GL_OES_EGL_image_external : require\n" : "";
+        String sampler = isOes ? "samplerExternalOES" : "sampler2D";
+        return ext +
+                "precision highp float;\n" +
+                "uniform " + sampler + " uTex;\n" +
+                "uniform mat3 uH0;\n" +
+                "uniform mat3 uH1;\n" +
+                "uniform mat3 uH2;\n" +
+                "uniform mat3 uH3;\n" +
+                "uniform vec4 uCamMask;\n" +    // 1.0 = visible, 0.0 = hidden (F, R, L, Ri)
+                "uniform vec4 uCamK1;\n" +      // Per-camera radial fisheye k1
+                "uniform vec4 uFlipXCam;\n" +   // Per-camera horizontal mirror
+                "uniform vec4 uFlipYCam;\n" +   // Per-camera vertical flip
+                "uniform float uSeamBlend;\n" +
+                "uniform float uExposure;\n" +
+                "uniform float uCrop;\n" +
+                "uniform float uLayout1x4;\n" +
+                "uniform float uFlipY;\n" +
+                "uniform vec4 uQuadMap;\n" +
+                "uniform float uXrayMode;\n" +  // 1.0 = 50/50 overlap X-ray for alignment, 0.0 = smooth feather blend
+                "uniform float uShowGrid;\n" +  // 1.0 = overlay subtle 1.0-unit metric grid
+                "uniform float uFlatCalib;\n" + // 1.0 = calibration lab (no vignette/under-chassis darkening)
+                "varying vec3 vWorld;\n" +
+                "\n" +
+                "vec2 mapQuadUvH(float qIdx, vec2 localUv) {\n" +
+                "  vec2 uvIn = vec2(localUv.x, (uFlipY > 0.5) ? (1.0 - localUv.y) : localUv.y);\n" +
+                "  vec2 c = clamp(uvIn, vec2(uCrop), vec2(1.0 - uCrop));\n" +
+                "  if (uLayout1x4 > 0.5) {\n" +
+                "    return vec2(c.x, (qIdx + c.y) * 0.25);\n" +
+                "  }\n" +
+                "  float col = mod(qIdx, 2.0);\n" +
+                "  float row = floor(qIdx * 0.5);\n" +
+                "  return vec2(col * 0.5 + c.x * 0.5, row * 0.5 + c.y * 0.5);\n" +
+                "}\n" +
+                "\n" +
+                "vec4 sampleHomographyCam(mat3 H, vec2 worldXY, float qIdx, float k1, float fx, float fy, out float weight) {\n" +
+                "  vec3 q = H * vec3(worldXY.x, worldXY.y, 1.0);\n" +
+                "  if (q.z <= 0.0001) { weight = 0.0; return vec4(0.0); }\n" +
+                "  vec2 uv = q.xy / q.z;\n" +
+                "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { weight = 0.0; return vec4(0.0); }\n" +
+                "  vec2 edge = min(uv, 1.0 - uv);\n" +
+                "  float dEdge = min(edge.x, edge.y);\n" +
+                "  if (uXrayMode > 0.5) {\n" +
+                "    weight = smoothstep(0.0, 0.008, dEdge);\n" +
+                "  } else {\n" +
+                "    float bw = max(0.02, uSeamBlend * 0.85);\n" +
+                "    weight = smoothstep(0.0, bw, dEdge);\n" +
+                "  }\n" +
+                "  vec2 camUv = vec2((fx > 0.5) ? (1.0 - uv.x) : uv.x, (fy > 0.5) ? (1.0 - uv.y) : uv.y);\n" +
+                "  vec2 centered = (camUv - 0.5) * 2.0;\n" +
+                "  float r2 = dot(centered, centered);\n" +
+                "  float denom = max(0.35, 1.0 + k1 * r2 + (0.28 * k1) * r2 * r2);\n" +
+                "  vec2 warpedUv = (centered / denom) * 0.5 + 0.5;\n" +
+                "  return texture2D(uTex, mapQuadUvH(qIdx, warpedUv));\n" +
+                "}\n" +
+                "\n" +
+                "void main() {\n" +
+                "  float bowlExt = (uFlatCalib > 0.5) ? 1.0 : (1.0 + max(0.0, vWorld.y) * 0.14);\n" +
+                "  vec2 worldXY = vec2(vWorld.x, -vWorld.z) * bowlExt;\n" +
+                "  vec3 sumRgb = vec3(0.0);\n" +
+                "  float sumW = 0.0;\n" +
+                "  float w;\n" +
+                "  if (uCamMask.x > 0.5) {\n" +
+                "    vec4 c0 = sampleHomographyCam(uH0, worldXY, uQuadMap.x, uCamK1.x, uFlipXCam.x, uFlipYCam.x, w);\n" +
+                "    sumRgb += c0.rgb * w; sumW += w;\n" +
+                "  }\n" +
+                "  if (uCamMask.y > 0.5) {\n" +
+                "    vec4 c1 = sampleHomographyCam(uH1, worldXY, uQuadMap.y, uCamK1.y, uFlipXCam.y, uFlipYCam.y, w);\n" +
+                "    sumRgb += c1.rgb * w; sumW += w;\n" +
+                "  }\n" +
+                "  if (uCamMask.z > 0.5) {\n" +
+                "    vec4 c2 = sampleHomographyCam(uH2, worldXY, uQuadMap.z, uCamK1.z, uFlipXCam.z, uFlipYCam.z, w);\n" +
+                "    sumRgb += c2.rgb * w; sumW += w;\n" +
+                "  }\n" +
+                "  if (uCamMask.w > 0.5) {\n" +
+                "    vec4 c3 = sampleHomographyCam(uH3, worldXY, uQuadMap.w, uCamK1.w, uFlipXCam.w, uFlipYCam.w, w);\n" +
+                "    sumRgb += c3.rgb * w; sumW += w;\n" +
+                "  }\n" +
+                "  vec3 bgCol = vec3(0.06, 0.08, 0.11);\n" +
+                "  vec3 rgb = (sumW > 0.001) ? mix(bgCol, sumRgb / sumW, clamp(sumW, 0.0, 1.0)) : bgCol;\n" +
+                "  rgb = clamp(rgb * uExposure, 0.0, 1.0);\n" +
+                "  if (uFlatCalib < 0.5) {\n" +
+                "    float rad = length(vec2(vWorld.x, vWorld.z));\n" +
+                "    float vig = 1.0 - smoothstep(6.2, 9.8, rad) * 0.34;\n" +
+                "    float under = smoothstep(0.55, 0.92, max(abs(vWorld.x) / 0.85, abs(vWorld.z) / 1.90));\n" +
+                "    rgb = mix(rgb * 0.28, rgb * vig, under);\n" +
+                "  }\n" +
+                "  if (uShowGrid > 0.5) {\n" +
+                "    vec2 g = abs(fract(worldXY + 0.5) - 0.5);\n" +
+                "    float line = 1.0 - smoothstep(0.012, 0.028, min(g.x, g.y));\n" +
+                "    float axis = 1.0 - smoothstep(0.018, 0.040, min(abs(worldXY.x), abs(worldXY.y)));\n" +
+                "    rgb = mix(rgb, vec3(0.18, 0.32, 0.45), line * 0.35);\n" +
+                "    rgb = mix(rgb, vec3(0.0, 0.83, 1.0), axis * 0.48);\n" +
+                "  }\n" +
+                "  gl_FragColor = vec4(rgb, 1.0);\n" +
+                "}\n";
+    }
+
     // Shared 4-camera Image Stitching GLSL body (parameterized for samplerExternalOES or sampler2D)
     private static String makeStitchFrag(boolean isOes) {
         String ext = isOes ? "#extension GL_OES_EGL_image_external : require\n" : "";
@@ -211,7 +321,17 @@ public class StitchBowlRenderer {
 
     // Programs
     private int progBowlOes, progBowl2d;
+    private int progQuadBowlOes, progQuadBowl2d;
+    private int progCalibPlaneOes, progCalibPlane2d;
     private int progSingleOes, progSingle2d, progSingleYuv;
+
+    // Cached 3x3 column-major Homography matrices for the 4 cameras (F, R, L, Ri)
+    private final float[][] homographies = new float[][]{
+            {1,0,0, 0,1,0, 0,0,1},
+            {1,0,0, 0,1,0, 0,0,1},
+            {1,0,0, 0,1,0, 0,0,1},
+            {1,0,0, 0,1,0, 0,0,1}
+    };
 
     // Textures
     private int oesTexId = 0;
@@ -244,6 +364,10 @@ public class StitchBowlRenderer {
     public void initGl() {
         progBowlOes = buildProgram(BOWL_VERT, makeStitchFrag(true));
         progBowl2d = buildProgram(BOWL_VERT, makeStitchFrag(false));
+        progQuadBowlOes = buildProgram(BOWL_VERT, makeQuadHomographyFrag(true));
+        progQuadBowl2d = buildProgram(BOWL_VERT, makeQuadHomographyFrag(false));
+        progCalibPlaneOes = buildProgram(CALIB_PLANE_VERT, makeQuadHomographyFrag(true));
+        progCalibPlane2d = buildProgram(CALIB_PLANE_VERT, makeQuadHomographyFrag(false));
         progSingleOes = buildProgram(QUAD_VERT, makeSingleCamFrag(true));
         progSingle2d = buildProgram(QUAD_VERT, makeSingleCamFrag(false));
         progSingleYuv = buildProgram(QUAD_VERT, YUV_SINGLE_FRAG);
@@ -291,7 +415,21 @@ public class StitchBowlRenderer {
     }
 
     public void setConfig(StitchConfig cfg) {
-        if (cfg != null) this.config = cfg;
+        if (cfg != null) {
+            this.config = cfg;
+            recomputeHomographies();
+        }
+    }
+
+    public void recomputeHomographies() {
+        StitchConfig cfg = this.config;
+        if (cfg == null) return;
+        for (int c = 0; c < 4; c++) {
+            float[] h = StitchConfig.computeWorldToUvHomography(cfg.camQuads[c]);
+            if (h != null) {
+                homographies[c] = h;
+            }
+        }
     }
 
     public void setOesAutoLayout(int autoLayout) {
@@ -349,6 +487,25 @@ public class StitchBowlRenderer {
     public void drawStitchedBowl(float[] vpMatrix, boolean flatTopDown) {
         if (!hasStitchedBowl()) return;
         boolean useOes = (feedMode == FEED_OES_2X2);
+        if (config.useQuadHomography) {
+            recomputeHomographies();
+            int prog = useOes ? progQuadBowlOes : progQuadBowl2d;
+            GLES20.glUseProgram(prog);
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uMVP"), 1, false, vpMatrix, 0);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uBowlHeight"), flatTopDown ? 0.08f : config.bowlHeight);
+            bindHomographyUniforms(prog, useOes, StitchConfig.MASK_ALL, false, false, false);
+
+            int hPos = GLES20.glGetAttribLocation(prog, "aPos");
+            if (hPos >= 0) {
+                bowlVbo.position(0);
+                GLES20.glEnableVertexAttribArray(hPos);
+                GLES20.glVertexAttribPointer(hPos, 3, GLES20.GL_FLOAT, false, 12, bowlVbo);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, bowlVertCount);
+                GLES20.glDisableVertexAttribArray(hPos);
+            }
+            return;
+        }
+
         int prog = useOes ? progBowlOes : progBowl2d;
         GLES20.glUseProgram(prog);
 
@@ -382,6 +539,75 @@ public class StitchBowlRenderer {
             GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, bowlVertCount);
             GLES20.glDisableVertexAttribArray(hPos);
         }
+    }
+
+    /**
+     * Renders the flat 1:1 orthographic Bird's-Eye calibration plane for interactive 4-corner alignment.
+     * Supports isolating specific cameras (e.g. Front + Left) and X-ray 50/50 overlap mode!
+     */
+    public void drawCalibrationPlane(float worldSpanX, float worldSpanY) {
+        if (!hasStitchedBowl()) return;
+        recomputeHomographies();
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+        boolean useOes = (feedMode == FEED_OES_2X2);
+        int prog = useOes ? progCalibPlaneOes : progCalibPlane2d;
+        GLES20.glUseProgram(prog);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(prog, "uWorldSpan"), worldSpanX, worldSpanY);
+        bindHomographyUniforms(prog, useOes, config.calibCamMask, config.calibXrayBlend, config.calibShowGrid, true);
+
+        int hPos = GLES20.glGetAttribLocation(prog, "aPos");
+        if (hPos >= 0) {
+            quadVbo.position(0);
+            GLES20.glEnableVertexAttribArray(hPos);
+            GLES20.glVertexAttribPointer(hPos, 2, GLES20.GL_FLOAT, false, 16, quadVbo);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisableVertexAttribArray(hPos);
+        }
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+    }
+
+    private void bindHomographyUniforms(int prog, boolean useOes, int mask, boolean xray, boolean showGrid, boolean flatCalib) {
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(prog, "uH0"), 1, false, homographies[0], 0);
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(prog, "uH1"), 1, false, homographies[1], 0);
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(prog, "uH2"), 1, false, homographies[2], 0);
+        GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(prog, "uH3"), 1, false, homographies[3], 0);
+
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uCamMask"),
+                (mask & StitchConfig.MASK_FRONT) != 0 ? 1f : 0f,
+                (mask & StitchConfig.MASK_REAR)  != 0 ? 1f : 0f,
+                (mask & StitchConfig.MASK_LEFT)  != 0 ? 1f : 0f,
+                (mask & StitchConfig.MASK_RIGHT) != 0 ? 1f : 0f);
+
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uCamK1"),
+                config.camFisheyeK1[0], config.camFisheyeK1[1], config.camFisheyeK1[2], config.camFisheyeK1[3]);
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uFlipXCam"),
+                config.camFlipX[0] ? 1f : 0f, config.camFlipX[1] ? 1f : 0f,
+                config.camFlipX[2] ? 1f : 0f, config.camFlipX[3] ? 1f : 0f);
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uFlipYCam"),
+                config.camFlipY[0] ? 1f : 0f, config.camFlipY[1] ? 1f : 0f,
+                config.camFlipY[2] ? 1f : 0f, config.camFlipY[3] ? 1f : 0f);
+
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSeamBlend"), config.seamBlend);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uExposure"), config.exposureGain);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uCrop"), config.cropMargin);
+
+        boolean use1x4 = (getEffectiveLayout() == OES_LAYOUT_1X4);
+        boolean isDemo = (feedMode == FEED_DEMO_2X2);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uLayout1x4"), use1x4 ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFlipY"), (!isDemo && config.flipVertical) ? 1f : 0f);
+        int[] qm = config.getSlotMap(use1x4, isDemo);
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uQuadMap"), qm[0], qm[1], qm[2], qm[3]);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uXrayMode"), xray ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uShowGrid"), showGrid ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFlatCalib"), flatCalib ? 1f : 0f);
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        if (useOes) {
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+        } else {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, demoTexId);
+        }
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uTex"), 0);
     }
 
     /**

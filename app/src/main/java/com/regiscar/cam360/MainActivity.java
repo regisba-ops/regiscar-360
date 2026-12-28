@@ -3,6 +3,9 @@ package com.regiscar.cam360;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -65,10 +68,11 @@ public class MainActivity extends Activity {
     private static final int TXT2 = Color.parseColor("#8B9BB4");
 
     private static final int TAB_360 = 0;
-    private static final int TAB_DVR = 1;
-    private static final int TAB_PHOTOS = 2;
-    private static final int TAB_PLATE = 3;
-    private static final int TAB_LIVE = 4;
+    private static final int TAB_CALIB = 1;
+    private static final int TAB_DVR = 2;
+    private static final int TAB_PHOTOS = 3;
+    private static final int TAB_PLATE = 4;
+    private static final int TAB_LIVE = 5;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService bg = Executors.newFixedThreadPool(2);
@@ -84,9 +88,21 @@ public class MainActivity extends Activity {
     // 360 3D Simulator + GPU Image Stitching state (synced with Garage)
     private CarProfileSync.Car3DProfile activeCarProfile;
     private Car3DGlView car3dView;
+    private StitchCalibGlView calibGlView;
+    private StitchHandlesOverlayView calibOverlayView;
     private SurfaceTexture stitchOesTexture;
+    private SurfaceTexture calibOesTexture;
     private Surface stitchDvrSurface;
     private MediaPlayer bgDvrPlayer;
+    private TextView tvCalibFeedBadge;
+    private LinearLayout calibPanelContainer;
+    private int calibSelectedCam = StitchConfig.CAM_FRONT;
+    private int calibSelectedCorner = 0;
+    private float calibStepSize = 0.05f;
+    private TextView[] tvCalibCornerBtns = new TextView[4];
+    private TextView tvCalibValX, tvCalibValY, tvCalibValK1, tvCalibActiveHeader, tvCalibMagicPreview;
+    private SeekBar sbCalibX, sbCalibY, sbCalibK1;
+    private boolean updatingCalibSliders = false;
     private int active360ViewMode = Car3DGlView.VIEW_3D_FRONT;
     private boolean doorsOpen360 = false;
     private boolean transparentChassis360 = false;
@@ -224,6 +240,14 @@ public class MainActivity extends Activity {
                                     && stitchConfig.sourceMode == StitchConfig.SRC_AUTO && !autoFallbackTriedAvm) {
                                 autoFallbackTriedAvm = true;
                                 startAvmBridgeFor360();
+                            }
+                        } else if (activeTab == TAB_CALIB) {
+                            updateCalibFeedBadge(status, active);
+                            if (active && calibGlView != null) {
+                                calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                            } else if (!active && (inUseError || (status != null && !status.startsWith("Abrindo")))
+                                    && stitchConfig.sourceMode == StitchConfig.SRC_AUTO) {
+                                fallbackCalibToDemoOrDvr();
                             }
                         }
                     }
@@ -413,6 +437,12 @@ public class MainActivity extends Activity {
                 startStitchFeedFor360();
             }
         }
+        if (calibGlView != null) {
+            try { calibGlView.onResume(); } catch (Exception ignored) {}
+            if (activeTab == TAB_CALIB && calibOesTexture != null) {
+                startStitchFeedForCalib();
+            }
+        }
     }
 
     @Override
@@ -422,6 +452,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(avmAutoTimeoutTask);
         stopBg360Feed();
         if (car3dView != null) { try { car3dView.onPause(); } catch (Exception ignored) {} }
+        if (calibGlView != null) { try { calibGlView.onPause(); } catch (Exception ignored) {} }
         if (liveCam != null) liveCam.closeCamera();
         if (avmBridge != null) avmBridge.disconnect();
         try {
@@ -469,6 +500,7 @@ public class MainActivity extends Activity {
         rescanMediaAsync();
         if (activeTab == TAB_LIVE) renderActiveTab();
         else if (activeTab == TAB_360 && stitchOesTexture != null) startStitchFeedFor360();
+        else if (activeTab == TAB_CALIB && calibOesTexture != null) startStitchFeedForCalib();
     }
 
     // ---- ROOT UI ----
@@ -543,7 +575,7 @@ public class MainActivity extends Activity {
 
     private void rebuildTabsBar() {
         tabsBar.removeAllViews();
-        String[] labels = new String[]{"Visão 360° 3D", "DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
+        String[] labels = new String[]{"Visão 360° 3D", "Calibrar Stitch", "DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             boolean sel = (activeTab == idx);
@@ -579,12 +611,19 @@ public class MainActivity extends Activity {
             try { car3dView.onPause(); } catch (Exception ignored) {}
             car3dView = null;
         }
+        if (calibGlView != null) {
+            try { calibGlView.onPause(); } catch (Exception ignored) {}
+            calibGlView = null;
+        }
+        calibOverlayView = null;
         stitchOesTexture = null;
+        calibOesTexture = null;
         if (liveCam != null) liveCam.closeCamera();
         if (avmBridge != null) avmBridge.disconnect();
         contentFrame.removeAllViews();
 
         if (activeTab == TAB_360) render360SimTab();
+        else if (activeTab == TAB_CALIB) renderCalibStitchTab();
         else if (activeTab == TAB_DVR) renderDvrTab();
         else if (activeTab == TAB_PHOTOS) renderPhotosTab();
         else if (activeTab == TAB_PLATE) renderPlateTab();
@@ -929,6 +968,41 @@ public class MainActivity extends Activity {
         });
         hdr.addView(bClose);
         col.addView(hdr);
+
+        // Quick jump to Interactive 4-Corner Homography Calibration Lab (Front + Left!)
+        LinearLayout quadQuickRow = new LinearLayout(this);
+        quadQuickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qqrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        qqrLp.topMargin = dp(8);
+        quadQuickRow.setLayoutParams(qqrLp);
+
+        Button bOpenCalib = makeBtn("⊞ Calibrar 4 Cantos (Handlers)", GREEN, BG);
+        bOpenCalib.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bOpenCalib.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.35f));
+        bOpenCalib.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                calibDrawerOpen = false;
+                activeTab = TAB_CALIB;
+                rebuildTabsBar();
+                renderActiveTab();
+            }
+        });
+
+        Button bMotor = makeBtn(stitchConfig.useQuadHomography ? "Motor: 4-Cantos" : "Motor: Clássico",
+                stitchConfig.useQuadHomography ? ACCENT : BTN,
+                stitchConfig.useQuadHomography ? BG : TXT1);
+        bMotor.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bMotor.setLayoutParams(lpWeight(0.95f, 5));
+        bMotor.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.useQuadHomography = !stitchConfig.useQuadHomography;
+                applyStitchConfigLive();
+                rebuildCalibDrawer();
+            }
+        });
+        quadQuickRow.addView(bOpenCalib);
+        quadQuickRow.addView(bMotor);
+        col.addView(quadQuickRow);
 
         TextView lblSrc = new TextView(this);
         lblSrc.setText("FONTE DE VÍDEO (AUTO CONECTA AO ABRIR)");
@@ -1406,6 +1480,771 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    // =========================================================================
+    // TAB 1: INTERACTIVE 4-CORNER IMAGE STITCHING CALIBRATION LAB (FRONT + LEFT)
+    // =========================================================================
+    private void renderCalibStitchTab() {
+        // Ensure active camera is visible in current mask
+        if ((stitchConfig.calibCamMask & (1 << calibSelectedCam)) == 0) {
+            for (int c = 0; c < 4; c++) {
+                if ((stitchConfig.calibCamMask & (1 << c)) != 0) {
+                    calibSelectedCam = c;
+                    break;
+                }
+            }
+        }
+
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // LEFT STAGE (61%): Big 1:1 Orthographic Top-Down Stitching View + Draggable 4-Corner Handles!
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackground(makeRounded(Color.BLACK, STROKE, 14, 1));
+        stage.setPadding(dp(2), dp(2), dp(2), dp(2));
+        stage.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.61f));
+
+        calibGlView = new StitchCalibGlView(this);
+        calibGlView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        calibGlView.setStitchConfig(stitchConfig);
+        calibGlView.setSurfaceReadyListener(new StitchCalibGlView.SurfaceReadyListener() {
+            @Override public void onCalibSurfaceTextureReady(SurfaceTexture st) {
+                calibOesTexture = st;
+                startStitchFeedForCalib();
+            }
+        });
+        stage.addView(calibGlView);
+
+        calibOverlayView = new StitchHandlesOverlayView(this);
+        calibOverlayView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        calibOverlayView.setConfig(stitchConfig);
+        calibOverlayView.setSelection(calibSelectedCam, calibSelectedCorner);
+        calibOverlayView.setListener(new StitchHandlesOverlayView.HandleListener() {
+            @Override public void onSelectionChanged(int camIdx, int cornerIdx) {
+                boolean camChanged = (calibSelectedCam != camIdx);
+                calibSelectedCam = camIdx;
+                calibSelectedCorner = cornerIdx;
+                if (camChanged) {
+                    rebuildCalibControlPanel();
+                } else {
+                    refreshCalibLiveValuesUi();
+                }
+            }
+
+            @Override public void onQuadMoved(int camIdx, int cornerIdx, boolean finished) {
+                calibSelectedCam = camIdx;
+                calibSelectedCorner = cornerIdx;
+                if (calibGlView != null) calibGlView.setStitchConfig(stitchConfig);
+                refreshCalibLiveValuesUi();
+                if (finished) {
+                    stitchConfig.useQuadHomography = true;
+                    stitchConfig.save(MainActivity.this);
+                }
+            }
+        });
+        stage.addView(calibOverlayView);
+
+        // Bottom-Right Legend Pill (keeps top-left F0/E1 handles 100% unobstructed!)
+        TextView tvLegend = new TextView(this);
+        tvLegend.setText("Arraste cantos (F/E) ou losangos das arestas");
+        tvLegend.setTextColor(TXT2);
+        tvLegend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        tvLegend.setTypeface(null, Typeface.BOLD);
+        tvLegend.setPadding(dp(8), dp(4), dp(8), dp(4));
+        tvLegend.setBackground(makeRounded(Color.parseColor("#CC0A0E14"), STROKE, 8, 1));
+        FrameLayout.LayoutParams lgLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+        lgLp.rightMargin = dp(8);
+        lgLp.bottomMargin = dp(8);
+        tvLegend.setLayoutParams(lgLp);
+        stage.addView(tvLegend);
+
+        // Bottom-Left Feed Status Badge (tap to cycle Camera / DVR / Demo 2x2)
+        tvCalibFeedBadge = new TextView(this);
+        tvCalibFeedBadge.setText("Conectando câmeras 360°...");
+        tvCalibFeedBadge.setTextColor(AMBER);
+        tvCalibFeedBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tvCalibFeedBadge.setTypeface(null, Typeface.BOLD);
+        tvCalibFeedBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        tvCalibFeedBadge.setBackground(makeRounded(Color.parseColor("#D80A0E14"), STROKE, 10, 1));
+        FrameLayout.LayoutParams fbLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+        fbLp.leftMargin = dp(8);
+        fbLp.bottomMargin = dp(8);
+        tvCalibFeedBadge.setLayoutParams(fbLp);
+        tvCalibFeedBadge.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                // Quick source cycle: Auto -> Camera2 -> DVR 2x2 -> Demo 2x2
+                if (stitchConfig.sourceMode == StitchConfig.SRC_DEMO_2X2) stitchConfig.sourceMode = StitchConfig.SRC_AUTO;
+                else if (stitchConfig.sourceMode == StitchConfig.SRC_AUTO) stitchConfig.sourceMode = StitchConfig.SRC_CAMERA2;
+                else if (stitchConfig.sourceMode == StitchConfig.SRC_CAMERA2) stitchConfig.sourceMode = StitchConfig.SRC_DVR_2X2;
+                else stitchConfig.sourceMode = StitchConfig.SRC_DEMO_2X2;
+                stitchConfig.save(MainActivity.this);
+                startStitchFeedForCalib();
+            }
+        });
+        stage.addView(tvCalibFeedBadge);
+
+        split.addView(stage);
+
+        // RIGHT PANEL (39%): Precision X/Y Controls, Camera Mask, Overlap Mode & Magic Numbers
+        ScrollView sv = new ScrollView(this);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.39f);
+        svLp.leftMargin = dp(10);
+        sv.setLayoutParams(svLp);
+        sv.setBackground(makeRounded(CARD, STROKE, 14, 1));
+        sv.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        calibPanelContainer = new LinearLayout(this);
+        calibPanelContainer.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(calibPanelContainer);
+        split.addView(sv);
+
+        contentFrame.addView(split);
+        rebuildCalibControlPanel();
+    }
+
+    private void updateCalibFeedBadge(String txt, boolean live) {
+        if (tvCalibFeedBadge != null) {
+            tvCalibFeedBadge.setText(txt);
+            tvCalibFeedBadge.setTextColor(live ? GREEN : AMBER);
+            tvCalibFeedBadge.setBackground(makeRounded(Color.parseColor("#D80A0E14"), live ? GREEN : STROKE, 10, 1));
+        }
+    }
+
+    private void startStitchFeedForCalib() {
+        stopBg360Feed();
+        if (calibGlView == null) return;
+        calibGlView.setStitchConfig(stitchConfig);
+
+        int mode = stitchConfig.sourceMode;
+        if (mode == StitchConfig.SRC_DEMO_2X2) {
+            calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_DEMO_2X2);
+            updateCalibFeedBadge("● Teste Fisheye 2×2 (toque p/ trocar fonte)", true);
+            return;
+        }
+        if (mode == StitchConfig.SRC_DVR_2X2) {
+            startDvrFeedForCalib();
+            return;
+        }
+
+        // Try real Camera2 first (K4811 Câm #1 1280x2880 1x4 is automatically sorted first!)
+        List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
+        if (!cams.isEmpty() && calibOesTexture != null) {
+            int idx = Math.max(0, Math.min(selected360CamIdx, cams.size() - 1));
+            LiveCameraController.CameraInfo ci = cams.get(idx);
+            int autoLay = ci.isVerticalStack ? StitchBowlRenderer.OES_LAYOUT_1X4
+                    : (ci.isQuad2x2 ? StitchBowlRenderer.OES_LAYOUT_2X2 : StitchBowlRenderer.OES_LAYOUT_SINGLE);
+            if (mode == StitchConfig.SRC_AUTO && autoLay == StitchBowlRenderer.OES_LAYOUT_SINGLE
+                    && stitchConfig.layoutMode == StitchConfig.LAYOUT_AUTO) {
+                // Single-camera emulator fallback -> use 4-cam DVR or Demo 2x2 so user can test Front + Left stitching immediately!
+                fallbackCalibToDemoOrDvr();
+                return;
+            }
+            calibGlView.setOesAutoLayout(autoLay);
+            updateCalibFeedBadge("Conectando " + ci.details + "...", false);
+            liveCam.openCameraToSurfaceTexture(ci, calibOesTexture);
+        } else {
+            fallbackCalibToDemoOrDvr();
+        }
+    }
+
+    private void fallbackCalibToDemoOrDvr() {
+        if (!scanResult.videos.isEmpty() && calibOesTexture != null) {
+            startDvrFeedForCalib();
+        } else if (calibGlView != null) {
+            calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_DEMO_2X2);
+            updateCalibFeedBadge("● Teste Fisheye 2×2 • Sem Câm 4-CH (toque p/ fonte)", true);
+        }
+    }
+
+    private void startDvrFeedForCalib() {
+        if (scanResult.videos.isEmpty() || calibOesTexture == null) {
+            if (calibGlView != null) {
+                calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_DEMO_2X2);
+                updateCalibFeedBadge("● Teste Fisheye 2×2 (sem vídeo DVR USB)", true);
+            }
+            return;
+        }
+        try {
+            DvrScanner.MediaEntry latest = scanResult.videos.get(0);
+            bgDvrPlayer = new MediaPlayer();
+            bgDvrPlayer.setDataSource(latest.file.getAbsolutePath());
+            stitchDvrSurface = new Surface(calibOesTexture);
+            bgDvrPlayer.setSurface(stitchDvrSurface);
+            bgDvrPlayer.setLooping(true);
+            bgDvrPlayer.setVolume(0f, 0f);
+            bgDvrPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    mp.start();
+                    if (calibGlView != null) {
+                        calibGlView.setOesAutoLayout(StitchBowlRenderer.OES_LAYOUT_2X2);
+                        calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                    }
+                }
+            });
+            bgDvrPlayer.prepareAsync();
+            updateCalibFeedBadge("● DVR 4-Câm Ao Vivo (" + latest.dateFolder + ")", true);
+        } catch (Exception e) {
+            if (calibGlView != null) calibGlView.setStitchFeedMode(StitchBowlRenderer.FEED_DEMO_2X2);
+            updateCalibFeedBadge("● Teste Fisheye 2×2 (erro DVR)", true);
+        }
+    }
+
+    private void rebuildCalibControlPanel() {
+        if (calibPanelContainer == null) return;
+        calibPanelContainer.removeAllViews();
+
+        // 1. Visible Cameras Mask (starts on Front + Left!)
+        calibPanelContainer.addView(makeCalibSectionLbl("CÂMERAS VISÍVEIS NO ENCAIXE"));
+        LinearLayout maskRow = new LinearLayout(this);
+        maskRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        mrLp.bottomMargin = dp(6);
+        maskRow.setLayoutParams(mrLp);
+
+        final Object[][] presets = new Object[][]{
+                {"Frente+Esq", StitchConfig.MASK_FRONT_LEFT},
+                {"Todas 4", StitchConfig.MASK_ALL},
+                {"Só Frente", StitchConfig.MASK_FRONT},
+                {"Só Esq.", StitchConfig.MASK_LEFT},
+                {"Trás+Dir", StitchConfig.MASK_REAR_RIGHT}
+        };
+        for (int i = 0; i < presets.length; i++) {
+            final String lbl = (String) presets[i][0];
+            final int m = (Integer) presets[i][1];
+            boolean sel = (stitchConfig.calibCamMask == m);
+            Button b = makeBtn(lbl, sel ? ACCENT : BTN, sel ? BG : TXT1);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+            b.setPadding(dp(2), 0, dp(2), 0);
+            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 4));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    stitchConfig.calibCamMask = m;
+                    if ((m & (1 << calibSelectedCam)) == 0) {
+                        for (int c = 0; c < 4; c++) {
+                            if ((m & (1 << c)) != 0) { calibSelectedCam = c; break; }
+                        }
+                    }
+                    pushCalibUpdate(true);
+                    rebuildCalibControlPanel();
+                }
+            });
+            maskRow.addView(b);
+        }
+        calibPanelContainer.addView(maskRow);
+
+        // 2. Blend Mode + Grid + Handles toggles
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mdLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        mdLp.bottomMargin = dp(8);
+        modeRow.setLayoutParams(mdLp);
+
+        Button bXray = makeBtn(stitchConfig.calibXrayBlend ? "Raio-X 50%" : "Costura Suave",
+                stitchConfig.calibXrayBlend ? AMBER : GREEN, BG);
+        bXray.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bXray.setLayoutParams(lpWeight(1.25f, 0));
+        bXray.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.calibXrayBlend = !stitchConfig.calibXrayBlend;
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+
+        Button bGrid = makeBtn(stitchConfig.calibShowGrid ? "Grade: ON" : "Grade: OFF",
+                stitchConfig.calibShowGrid ? Color.parseColor("#1D334A") : BTN,
+                stitchConfig.calibShowGrid ? ACCENT : TXT2);
+        bGrid.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bGrid.setLayoutParams(lpWeight(0.95f, 4));
+        bGrid.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.calibShowGrid = !stitchConfig.calibShowGrid;
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+
+        Button bHdl = makeBtn(stitchConfig.calibShowHandles ? "Alças: ON" : "Alças: OFF",
+                stitchConfig.calibShowHandles ? Color.parseColor("#1D334A") : BTN,
+                stitchConfig.calibShowHandles ? ACCENT : TXT2);
+        bHdl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bHdl.setLayoutParams(lpWeight(0.95f, 4));
+        bHdl.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.calibShowHandles = !stitchConfig.calibShowHandles;
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+
+        modeRow.addView(bXray);
+        modeRow.addView(bGrid);
+        modeRow.addView(bHdl);
+        calibPanelContainer.addView(modeRow);
+
+        // 3. Active Camera Selector (Frontal | Esquerda | Traseira | Direita)
+        calibPanelContainer.addView(makeCalibSectionLbl("CÂMERA EM EDIÇÃO (4 ARESTAS X / Y)"));
+        LinearLayout camRow = new LinearLayout(this);
+        camRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        crLp.bottomMargin = dp(6);
+        camRow.setLayoutParams(crLp);
+
+        int[] camOrder = new int[]{StitchConfig.CAM_FRONT, StitchConfig.CAM_LEFT, StitchConfig.CAM_REAR, StitchConfig.CAM_RIGHT};
+        for (int i = 0; i < camOrder.length; i++) {
+            final int c = camOrder[i];
+            boolean sel = (calibSelectedCam == c);
+            int cCol = StitchHandlesOverlayView.CAM_COLORS[c];
+            Button b = makeBtn(StitchConfig.getCameraShortName(c), sel ? cCol : BTN, sel ? BG : cCol);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 4));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    calibSelectedCam = c;
+                    // Auto-enable this camera in the mask if it was hidden
+                    if ((stitchConfig.calibCamMask & (1 << c)) == 0) {
+                        stitchConfig.calibCamMask |= (1 << c);
+                    }
+                    pushCalibUpdate(true);
+                    rebuildCalibControlPanel();
+                }
+            });
+            camRow.addView(b);
+        }
+        calibPanelContainer.addView(camRow);
+
+        // 4. 4 Corner / Edge Selector (2x2 grid showing live X, Y for each vertex!)
+        int[][] cornerRows = new int[][]{{0, 1}, {3, 2}};
+        for (int r = 0; r < 2; r++) {
+            LinearLayout cRow = new LinearLayout(this);
+            cRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+            rlp.bottomMargin = dp(5);
+            cRow.setLayoutParams(rlp);
+            for (int col = 0; col < 2; col++) {
+                final int pIdx = cornerRows[r][col];
+                TextView tv = new TextView(this);
+                tv.setGravity(Gravity.CENTER);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                tv.setTypeface(null, Typeface.BOLD);
+                tv.setLayoutParams(lpWeight(1f, col == 0 ? 0 : 5));
+                tv.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        calibSelectedCorner = pIdx;
+                        if (calibOverlayView != null) calibOverlayView.setSelection(calibSelectedCam, calibSelectedCorner);
+                        refreshCalibLiveValuesUi();
+                    }
+                });
+                tvCalibCornerBtns[pIdx] = tv;
+                cRow.addView(tv);
+            }
+            calibPanelContainer.addView(cRow);
+        }
+
+        // 5. Fine X / Y Tuning for Selected Corner + Step selector (0.01 / 0.05 / 0.20)
+        LinearLayout stepHdr = new LinearLayout(this);
+        stepHdr.setOrientation(LinearLayout.HORIZONTAL);
+        stepHdr.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+        shLp.topMargin = dp(2);
+        stepHdr.setLayoutParams(shLp);
+
+        tvCalibActiveHeader = new TextView(this);
+        tvCalibActiveHeader.setTextColor(StitchHandlesOverlayView.CAM_COLORS[calibSelectedCam]);
+        tvCalibActiveHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvCalibActiveHeader.setTypeface(null, Typeface.BOLD);
+        tvCalibActiveHeader.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        stepHdr.addView(tvCalibActiveHeader);
+
+        float[] steps = new float[]{0.01f, 0.05f, 0.20f};
+        for (int i = 0; i < steps.length; i++) {
+            final float st = steps[i];
+            boolean sel = Math.abs(calibStepSize - st) < 0.001f;
+            TextView pill = makePill(String.format(Locale.US, "±%.2f", st), sel ? ACCENT : BTN, sel ? BG : TXT2);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+            pill.setPadding(dp(6), dp(3), dp(6), dp(3));
+            addMarginStart(pill, 4);
+            pill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    calibStepSize = st;
+                    rebuildCalibControlPanel();
+                }
+            });
+            stepHdr.addView(pill);
+        }
+        calibPanelContainer.addView(stepHdr);
+
+        // Eixo X row: [-] value [+] + SeekBar (-7.50 .. +7.50 => 0..1500)
+        LinearLayout xRow = new LinearLayout(this);
+        xRow.setOrientation(LinearLayout.HORIZONTAL);
+        xRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams xrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        xrLp.topMargin = dp(4);
+        xRow.setLayoutParams(xrLp);
+
+        TextView lx = new TextView(this);
+        lx.setText("X:");
+        lx.setTextColor(ACCENT);
+        lx.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lx.setTypeface(null, Typeface.BOLD);
+        xRow.addView(lx);
+
+        Button bXm = makeBtn("−", BTN, TXT1);
+        bXm.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(32)));
+        bXm.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeSelectedCorner(-calibStepSize, 0f); }
+        });
+        LinearLayout.LayoutParams bxmLp = (LinearLayout.LayoutParams) bXm.getLayoutParams();
+        bxmLp.leftMargin = dp(6);
+        xRow.addView(bXm);
+
+        tvCalibValX = new TextView(this);
+        tvCalibValX.setTextColor(TXT1);
+        tvCalibValX.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvCalibValX.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvCalibValX.setGravity(Gravity.CENTER);
+        tvCalibValX.setLayoutParams(new LinearLayout.LayoutParams(dp(62), ViewGroup.LayoutParams.WRAP_CONTENT));
+        xRow.addView(tvCalibValX);
+
+        Button bXp = makeBtn("+", BTN, TXT1);
+        bXp.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(32)));
+        bXp.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeSelectedCorner(calibStepSize, 0f); }
+        });
+        xRow.addView(bXp);
+
+        sbCalibX = new SeekBar(this);
+        sbCalibX.setMax(1500);
+        LinearLayout.LayoutParams sbxLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sbxLp.leftMargin = dp(4);
+        sbCalibX.setLayoutParams(sbxLp);
+        sbCalibX.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingCalibSliders) return;
+                stitchConfig.camQuads[calibSelectedCam][calibSelectedCorner * 2] = StitchConfig.clampCoord((progress - 750) / 100f);
+                pushCalibUpdate(false);
+                refreshCalibLiveValuesUi();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { pushCalibUpdate(true); }
+        });
+        xRow.addView(sbCalibX);
+        calibPanelContainer.addView(xRow);
+
+        // Eixo Y row: [-] value [+] + SeekBar (-7.50 .. +7.50 => 0..1500)
+        LinearLayout yRow = new LinearLayout(this);
+        yRow.setOrientation(LinearLayout.HORIZONTAL);
+        yRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams yrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        yrLp.topMargin = dp(4);
+        yRow.setLayoutParams(yrLp);
+
+        TextView ly = new TextView(this);
+        ly.setText("Y:");
+        ly.setTextColor(GREEN);
+        ly.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ly.setTypeface(null, Typeface.BOLD);
+        yRow.addView(ly);
+
+        Button bYm = makeBtn("−", BTN, TXT1);
+        bYm.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(32)));
+        bYm.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeSelectedCorner(0f, -calibStepSize); }
+        });
+        LinearLayout.LayoutParams bymLp = (LinearLayout.LayoutParams) bYm.getLayoutParams();
+        bymLp.leftMargin = dp(6);
+        yRow.addView(bYm);
+
+        tvCalibValY = new TextView(this);
+        tvCalibValY.setTextColor(TXT1);
+        tvCalibValY.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvCalibValY.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvCalibValY.setGravity(Gravity.CENTER);
+        tvCalibValY.setLayoutParams(new LinearLayout.LayoutParams(dp(62), ViewGroup.LayoutParams.WRAP_CONTENT));
+        yRow.addView(tvCalibValY);
+
+        Button bYp = makeBtn("+", BTN, TXT1);
+        bYp.setLayoutParams(new LinearLayout.LayoutParams(dp(38), dp(32)));
+        bYp.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeSelectedCorner(0f, calibStepSize); }
+        });
+        yRow.addView(bYp);
+
+        sbCalibY = new SeekBar(this);
+        sbCalibY.setMax(1500);
+        LinearLayout.LayoutParams sbyLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sbyLp.leftMargin = dp(4);
+        sbCalibY.setLayoutParams(sbyLp);
+        sbCalibY.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingCalibSliders) return;
+                stitchConfig.camQuads[calibSelectedCam][calibSelectedCorner * 2 + 1] = StitchConfig.clampCoord((progress - 750) / 100f);
+                pushCalibUpdate(false);
+                refreshCalibLiveValuesUi();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { pushCalibUpdate(true); }
+        });
+        yRow.addView(sbCalibY);
+        calibPanelContainer.addView(yRow);
+
+        // 6. Whole-Camera Nudge & Lens Distortion (Move all 4 corners / Zoom / k1 / Flip)
+        calibPanelContainer.addView(makeCalibSectionLbl("MOVER CÂMERA INTEIRA & LENTE FISHEYE"));
+        LinearLayout moveRow = new LinearLayout(this);
+        moveRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        mvLp.bottomMargin = dp(5);
+        moveRow.setLayoutParams(mvLp);
+
+        String[] mLbls = new String[]{"←", "↑", "↓", "→", "Zoom−", "Zoom+"};
+        for (int i = 0; i < mLbls.length; i++) {
+            final int act = i;
+            Button b = makeBtn(mLbls[i], BTN, i >= 4 ? ACCENT : TXT1);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            b.setPadding(dp(2), 0, dp(2), 0);
+            b.setLayoutParams(lpWeight(i >= 4 ? 1.15f : 0.85f, i == 0 ? 0 : 4));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    float step = Math.max(0.05f, calibStepSize);
+                    if (act == 0) stitchConfig.translateCameraQuad(calibSelectedCam, -step, 0f);
+                    else if (act == 1) stitchConfig.translateCameraQuad(calibSelectedCam, 0f, step);
+                    else if (act == 2) stitchConfig.translateCameraQuad(calibSelectedCam, 0f, -step);
+                    else if (act == 3) stitchConfig.translateCameraQuad(calibSelectedCam, step, 0f);
+                    else if (act == 4) stitchConfig.scaleCameraQuad(calibSelectedCam, 0.96f);
+                    else stitchConfig.scaleCameraQuad(calibSelectedCam, 1.04f);
+                    pushCalibUpdate(true);
+                    refreshCalibLiveValuesUi();
+                }
+            });
+            moveRow.addView(b);
+        }
+        calibPanelContainer.addView(moveRow);
+
+        // Per-camera Fisheye k1 + Flip X / Flip Y
+        LinearLayout lensRow = new LinearLayout(this);
+        lensRow.setOrientation(LinearLayout.HORIZONTAL);
+        lensRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        lrLp.bottomMargin = dp(5);
+        lensRow.setLayoutParams(lrLp);
+
+        tvCalibValK1 = new TextView(this);
+        tvCalibValK1.setTextColor(TXT2);
+        tvCalibValK1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tvCalibValK1.setTypeface(null, Typeface.BOLD);
+        lensRow.addView(tvCalibValK1);
+
+        sbCalibK1 = new SeekBar(this);
+        sbCalibK1.setMax(75);
+        sbCalibK1.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sbCalibK1.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingCalibSliders) return;
+                stitchConfig.camFisheyeK1[calibSelectedCam] = progress / 100f;
+                pushCalibUpdate(false);
+                refreshCalibLiveValuesUi();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { pushCalibUpdate(true); }
+        });
+        lensRow.addView(sbCalibK1);
+
+        Button bFx = makeBtn(stitchConfig.camFlipX[calibSelectedCam] ? "Esp.X ON" : "Esp.X",
+                stitchConfig.camFlipX[calibSelectedCam] ? AMBER : BTN,
+                stitchConfig.camFlipX[calibSelectedCam] ? BG : TXT1);
+        bFx.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        bFx.setPadding(dp(6), 0, dp(6), 0);
+        bFx.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        bFx.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.camFlipX[calibSelectedCam] = !stitchConfig.camFlipX[calibSelectedCam];
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+        lensRow.addView(bFx);
+
+        Button bFy = makeBtn(stitchConfig.camFlipY[calibSelectedCam] ? "Inv.Y ON" : "Inv.Y",
+                stitchConfig.camFlipY[calibSelectedCam] ? AMBER : BTN,
+                stitchConfig.camFlipY[calibSelectedCam] ? BG : TXT1);
+        bFy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        bFy.setPadding(dp(6), 0, dp(6), 0);
+        LinearLayout.LayoutParams bfyLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        bfyLp.leftMargin = dp(4);
+        bFy.setLayoutParams(bfyLp);
+        bFy.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.camFlipY[calibSelectedCam] = !stitchConfig.camFlipY[calibSelectedCam];
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+        lensRow.addView(bFy);
+        calibPanelContainer.addView(lensRow);
+
+        // 7. Live Magic Numbers preview + Export / Reset actions
+        tvCalibMagicPreview = new TextView(this);
+        tvCalibMagicPreview.setTextColor(TXT2);
+        tvCalibMagicPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        tvCalibMagicPreview.setTypeface(Typeface.MONOSPACE);
+        tvCalibMagicPreview.setPadding(dp(8), dp(5), dp(8), dp(5));
+        tvCalibMagicPreview.setBackground(makeRounded(BG, STROKE, 8, 1));
+        LinearLayout.LayoutParams mpLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mpLp.bottomMargin = dp(6);
+        tvCalibMagicPreview.setLayoutParams(mpLp);
+        calibPanelContainer.addView(tvCalibMagicPreview);
+
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        actRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
+
+        Button bMagic = makeBtn("Magic Numbers (Copiar)", GREEN, BG);
+        bMagic.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bMagic.setLayoutParams(lpWeight(1.45f, 0));
+        bMagic.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openMagicNumbersDialog(); }
+        });
+
+        Button bResetCam = makeBtn("Reset Câm.", BTN, AMBER);
+        bResetCam.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bResetCam.setLayoutParams(lpWeight(0.85f, 5));
+        bResetCam.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.resetCameraQuad(calibSelectedCam);
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+                Toast.makeText(MainActivity.this,
+                        "Cantos restaurados: " + StitchConfig.getCameraShortName(calibSelectedCam),
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        actRow.addView(bMagic);
+        actRow.addView(bResetCam);
+        calibPanelContainer.addView(actRow);
+
+        refreshCalibLiveValuesUi();
+    }
+
+    private TextView makeCalibSectionLbl(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(TXT2);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding(0, dp(3), 0, dp(3));
+        return tv;
+    }
+
+    private void nudgeSelectedCorner(float dx, float dy) {
+        float[] q = stitchConfig.camQuads[calibSelectedCam];
+        q[calibSelectedCorner * 2] = StitchConfig.clampCoord(q[calibSelectedCorner * 2] + dx);
+        q[calibSelectedCorner * 2 + 1] = StitchConfig.clampCoord(q[calibSelectedCorner * 2 + 1] + dy);
+        pushCalibUpdate(true);
+        refreshCalibLiveValuesUi();
+    }
+
+    private void pushCalibUpdate(boolean saveToDisk) {
+        stitchConfig.useQuadHomography = true;
+        if (calibGlView != null) calibGlView.setStitchConfig(stitchConfig);
+        if (calibOverlayView != null) {
+            calibOverlayView.setConfig(stitchConfig);
+            calibOverlayView.setSelection(calibSelectedCam, calibSelectedCorner);
+        }
+        if (saveToDisk) stitchConfig.save(this);
+    }
+
+    private void refreshCalibLiveValuesUi() {
+        if (tvCalibValX == null || stitchConfig == null) return;
+        float[] q = stitchConfig.camQuads[calibSelectedCam];
+        int camCol = StitchHandlesOverlayView.CAM_COLORS[calibSelectedCam];
+
+        for (int p = 0; p < 4; p++) {
+            TextView tv = tvCalibCornerBtns[p];
+            if (tv == null) continue;
+            boolean sel = (p == calibSelectedCorner);
+            String txt = StitchConfig.getCornerLabel(calibSelectedCam, p)
+                    + "\n" + String.format(Locale.US, "(%.2f, %.2f)", q[p * 2], q[p * 2 + 1]);
+            tv.setText(txt);
+            tv.setTextColor(sel ? BG : TXT1);
+            tv.setBackground(makeRounded(sel ? camCol : BTN, sel ? camCol : STROKE, 8, sel ? 2 : 1));
+        }
+
+        float curX = q[calibSelectedCorner * 2];
+        float curY = q[calibSelectedCorner * 2 + 1];
+        float curK1 = stitchConfig.camFisheyeK1[calibSelectedCam];
+
+        if (tvCalibActiveHeader != null) {
+            tvCalibActiveHeader.setText(StitchConfig.getCameraShortName(calibSelectedCam)
+                    + " • " + StitchConfig.getCornerLabel(calibSelectedCam, calibSelectedCorner));
+            tvCalibActiveHeader.setTextColor(camCol);
+        }
+        tvCalibValX.setText(String.format(Locale.US, "%+.2f", curX));
+        tvCalibValY.setText(String.format(Locale.US, "%+.2f", curY));
+        if (tvCalibValK1 != null) tvCalibValK1.setText(String.format(Locale.US, "k1=%.2f", curK1));
+
+        updatingCalibSliders = true;
+        if (sbCalibX != null) sbCalibX.setProgress(Math.max(0, Math.min(1500, Math.round(curX * 100f) + 750)));
+        if (sbCalibY != null) sbCalibY.setProgress(Math.max(0, Math.min(1500, Math.round(curY * 100f) + 750)));
+        if (sbCalibK1 != null) sbCalibK1.setProgress(Math.max(0, Math.min(75, Math.round(curK1 * 100f))));
+        updatingCalibSliders = false;
+
+        if (tvCalibMagicPreview != null) {
+            tvCalibMagicPreview.setText(String.format(Locale.US,
+                    "%s: P0(%.2f,%.2f) P1(%.2f,%.2f)\n          P2(%.2f,%.2f) P3(%.2f,%.2f)",
+                    StitchConfig.getCameraShortName(calibSelectedCam).toUpperCase(Locale.US),
+                    q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]));
+        }
+    }
+
+    private void openMagicNumbersDialog() {
+        stitchConfig.save(this);
+        final String summary = stitchConfig.formatMagicNumbersSummary()
+                + "\n\nSalvo automaticamente em:\n/sdcard/RegisCar/stitch_quads.json";
+
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setText(summary);
+        tv.setTextColor(TXT1);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+        tv.setBackgroundColor(BG);
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Magic Numbers — Calibração 4 Cantos (X, Y)")
+                .setView(sv)
+                .setPositiveButton("Copiar Valores", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        try {
+                            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newPlainText("RegisCar360_MagicNumbers", stitchConfig.toQuadsJson()));
+                                Toast.makeText(MainActivity.this, "JSON dos Magic Numbers copiado!", Toast.LENGTH_SHORT).show();
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                })
+                .setNeutralButton("Aplicar no 360° 3D", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        stitchConfig.useQuadHomography = true;
+                        stitchConfig.save(MainActivity.this);
+                        activeTab = TAB_360;
+                        rebuildTabsBar();
+                        renderActiveTab();
+                    }
+                })
+                .setNegativeButton("Fechar", null)
+                .show();
     }
 
     // ---- TAB 0: DVR VIDEOS + 4-QUADRANT ZOOM PLAYER ----
