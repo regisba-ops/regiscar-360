@@ -102,6 +102,12 @@ public class Car3DGlView extends GLSurfaceView {
         });
     }
 
+    public void setOesAuto1x4Vertical(final boolean is1x4) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.setOesAuto1x4Vertical(is1x4); }
+        });
+    }
+
     public void pushAvmYuvFrame(byte[] nv21, int w, int h) {
         renderer.pushAvmYuvFrame(nv21, w, h);
     }
@@ -307,6 +313,10 @@ public class Car3DGlView extends GLSurfaceView {
 
         void setStitchConfig(StitchConfig cfg) {
             stitchBowl.setConfig(cfg);
+        }
+
+        void setOesAuto1x4Vertical(boolean is1x4) {
+            stitchBowl.setOesAuto1x4Vertical(is1x4);
         }
 
         void pushAvmYuvFrame(byte[] nv21, int w, int h) {

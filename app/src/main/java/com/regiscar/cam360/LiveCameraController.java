@@ -21,9 +21,9 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Probes all Android Camera2 devices exposed by the head unit (e.g. TP2850 / TP9950 2x2 GridCamera / USB UVC)
- * and renders live hardware-accelerated preview either to a TextureView or directly to an OpenGL SurfaceTexture
- * for real-time 60 FPS Image Stitching!
+ * Probes all Android Camera2 devices exposed by the head unit (especially K4811 4-channel AHD 1x4
+ * vertical stack 1280x2880 / 1920x4320 from TP2850 / TP9950) and renders live hardware-accelerated
+ * preview either to a TextureView or directly to an OpenGL SurfaceTexture for 60 FPS Image Stitching.
  */
 public class LiveCameraController {
 
@@ -32,12 +32,14 @@ public class LiveCameraController {
         public final String label;
         public final String details;
         public final Size bestSize;
+        public final boolean isVerticalStack;
 
-        public CameraInfo(String id, String label, String details, Size bestSize) {
+        public CameraInfo(String id, String label, String details, Size bestSize, boolean isVerticalStack) {
             this.id = id;
             this.label = label;
             this.details = details;
             this.bestSize = bestSize;
+            this.isVerticalStack = isVerticalStack;
         }
     }
 
@@ -69,35 +71,62 @@ public class LiveCameraController {
                 CameraCharacteristics cc = manager.getCameraCharacteristics(id);
                 Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                 String faceStr = (facing == null) ? "Externa"
-                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "Traseira / AHD 360"
+                        : (facing == CameraCharacteristics.LENS_FACING_BACK ? "AHD 360"
                         : (facing == CameraCharacteristics.LENS_FACING_FRONT ? "Frontal" : "Externa / USB"));
 
                 Size best = new Size(1280, 720);
+                Size bestVertStack = null;
+                Size best2x2 = null;
+                Size bestStd = null;
                 int maxW = 0, maxH = 0;
+
                 StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                 if (map != null) {
                     Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
                     if (sizes != null && sizes.length > 0) {
                         best = sizes[0];
                         for (Size s : sizes) {
-                            int px = s.getWidth() * s.getHeight();
-                            if (px > maxW * maxH) {
-                                maxW = s.getWidth();
-                                maxH = s.getHeight();
+                            int w = s.getWidth(), h = s.getHeight();
+                            if (w * h > maxW * maxH) {
+                                maxW = w;
+                                maxH = h;
                             }
-                            // Prefer 2560x1440 (K4811 2x2 720p quad-grid) or 1920x1080 or 1280x720
-                            if (s.getWidth() == 2560 && s.getHeight() == 1440) {
-                                best = s;
-                            } else if (best.getWidth() != 2560 && s.getWidth() == 1920 && s.getHeight() == 1080) {
-                                best = s;
-                            } else if (best.getWidth() != 2560 && best.getWidth() != 1920 && s.getWidth() == 1280 && s.getHeight() == 720) {
-                                best = s;
+                            // Priority 1: K4811 native 1x4 vertical stack (1280x2880 or 1920x4320 or any h >= w*2)
+                            if (w == 1280 && h == 2880) {
+                                bestVertStack = s;
+                            } else if (w == 1920 && h == 4320 && bestVertStack == null) {
+                                bestVertStack = s;
+                            } else if (h >= w * 2 && bestVertStack == null) {
+                                bestVertStack = s;
+                            }
+                            // Priority 2: 2x2 quad grid (2560x1440)
+                            if (w == 2560 && h == 1440) {
+                                best2x2 = s;
+                            }
+                            // Priority 3: Standard HD (1920x1080 or 1280x720)
+                            if (w == 1920 && h == 1080) {
+                                bestStd = s;
+                            } else if (w == 1280 && h == 720 && bestStd == null) {
+                                bestStd = s;
                             }
                         }
                     }
                 }
-                String det = faceStr + " • Máx " + (maxW > 0 ? (maxW + "x" + maxH) : "720p");
-                list.add(new CameraInfo(id, "Câmera #" + id + " (" + faceStr + ")", det, best));
+
+                boolean verticalStack = false;
+                if (bestVertStack != null) {
+                    best = bestVertStack;
+                    verticalStack = true;
+                } else if (best2x2 != null) {
+                    best = best2x2;
+                } else if (bestStd != null) {
+                    best = bestStd;
+                }
+
+                String fmtTag = verticalStack ? " [1×4 K4811]" : "";
+                String det = faceStr + " • " + best.getWidth() + "x" + best.getHeight() + fmtTag
+                        + " (máx " + (maxW > 0 ? (maxW + "x" + maxH) : "720p") + ")";
+                list.add(new CameraInfo(id, "Câmera #" + id + " (" + faceStr + ")", det, best, verticalStack));
             }
         } catch (Exception ignored) {}
         return list;
@@ -172,7 +201,8 @@ public class LiveCameraController {
                     captureSession = session;
                     try {
                         session.setRepeatingRequest(req.build(), null, bgHandler);
-                        notifyStatus("● AO VIVO — " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + ")", true, false);
+                        String modeTag = info.isVerticalStack ? " • 4 Câm 1×4" : "";
+                        notifyStatus("● AO VIVO — " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + modeTag + ")", true, false);
                     } catch (Exception e) {
                         notifyStatus("Erro ao iniciar stream: " + e.getMessage(), false, false);
                     }

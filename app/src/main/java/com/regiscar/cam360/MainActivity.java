@@ -870,14 +870,46 @@ public class MainActivity extends Activity {
                     }
                 });
 
-        // Bottom actions: Quadrant Order + Reset Defaults
+        // Bottom actions: Layout Mode (1x4 K4811 / 2x2 DVR) + Camera Order + Mirror/Flip + Reset
+        LinearLayout layRow = new LinearLayout(this);
+        layRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        llp.topMargin = dp(8);
+        layRow.setLayoutParams(llp);
+
+        Button bLay = makeBtn("Formato: " + stitchConfig.getLayoutModeLabel(), BTN, GREEN);
+        bLay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bLay.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
+        bLay.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.layoutMode = (stitchConfig.layoutMode + 1) % 3;
+                applyStitchConfigLive();
+                rebuildCalibDrawer();
+            }
+        });
+
+        Button bFlip = makeBtn(stitchConfig.flipVertical ? "Inverter V: ON" : "Inverter V",
+                stitchConfig.flipVertical ? AMBER : BTN, stitchConfig.flipVertical ? BG : TXT1);
+        bFlip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bFlip.setLayoutParams(lpWeight(0.85f, 6));
+        bFlip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.flipVertical = !stitchConfig.flipVertical;
+                applyStitchConfigLive();
+                rebuildCalibDrawer();
+            }
+        });
+        layRow.addView(bLay);
+        layRow.addView(bFlip);
+        col.addView(layRow);
+
         LinearLayout foot = new LinearLayout(this);
         foot.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
-        flp.topMargin = dp(8);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        flp.topMargin = dp(6);
         foot.setLayoutParams(flp);
 
-        Button bQuad = makeBtn("Ordem: " + stitchConfig.getQuadPresetLabel(), BTN, ACCENT);
+        Button bQuad = makeBtn(stitchConfig.getQuadPresetLabel(), BTN, ACCENT);
         bQuad.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         bQuad.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
         bQuad.setOnClickListener(new View.OnClickListener() {
@@ -991,8 +1023,11 @@ public class MainActivity extends Activity {
     private void startCamera2StitchFeed(boolean allowFallback) {
         List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
         if (!cams.isEmpty() && stitchOesTexture != null) {
-            update360FeedBadge("Conectando Camera2 2×2 (" + cams.get(0).label + ")...", false);
-            liveCam.openCameraToSurfaceTexture(cams.get(0), stitchOesTexture);
+            LiveCameraController.CameraInfo ci = cams.get(0);
+            // K4811 native Camera #0 outputs 1x4 vertical stack (1280x2880 or 4 vertical slices even if HAL scales)
+            if (car3dView != null) car3dView.setOesAuto1x4Vertical(true);
+            update360FeedBadge("Conectando Camera2 (" + ci.details + ")...", false);
+            liveCam.openCameraToSurfaceTexture(ci, stitchOesTexture);
         } else if (allowFallback) {
             autoFallbackTriedAvm = true;
             startAvmBridgeFor360();
@@ -1044,7 +1079,10 @@ public class MainActivity extends Activity {
             bgDvrPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override public void onPrepared(MediaPlayer mp) {
                     mp.start();
-                    if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                    if (car3dView != null) {
+                        car3dView.setOesAuto1x4Vertical(false); // USB DVR MP4 is 2x2 grid (TL=F, TR=R, BL=B, BR=L)
+                        car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                    }
                 }
             });
             bgDvrPlayer.prepareAsync();

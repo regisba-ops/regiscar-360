@@ -58,11 +58,17 @@ public class StitchBowlRenderer {
                 "uniform float uSeamBlend;\n" +
                 "uniform float uExposure;\n" +
                 "uniform float uCrop;\n" +
-                "uniform vec4 uQuadMap;\n" + // x=frontQ, y=rearQ, z=leftQ, w=rightQ (0=TL,1=TR,2=BL,3=BR)
+                "uniform float uLayout1x4;\n" + // 1.0 = K4811 1x4 vertical stack (full width u, 4 vertical bands), 0.0 = 2x2 grid
+                "uniform float uFlipY;\n" +
+                "uniform vec4 uQuadMap;\n" +   // x=frontSlot, y=rearSlot, z=leftSlot, w=rightSlot (0..3)
                 "varying vec3 vWorld;\n" +
                 "\n" +
                 "vec2 mapQuadUv(float qIdx, vec2 localUv) {\n" +
-                "  vec2 c = clamp(localUv, vec2(uCrop), vec2(1.0 - uCrop));\n" +
+                "  vec2 uvIn = vec2(localUv.x, (uFlipY > 0.5) ? (1.0 - localUv.y) : localUv.y);\n" +
+                "  vec2 c = clamp(uvIn, vec2(uCrop), vec2(1.0 - uCrop));\n" +
+                "  if (uLayout1x4 > 0.5) {\n" +
+                "    return vec2(c.x, (qIdx + c.y) * 0.25);\n" +
+                "  }\n" +
                 "  float col = mod(qIdx, 2.0);\n" +
                 "  float row = floor(qIdx * 0.5);\n" +
                 "  return vec2(col * 0.5 + c.x * 0.5, row * 0.5 + c.y * 0.5);\n" +
@@ -86,24 +92,21 @@ public class StitchBowlRenderer {
                 "  float y = vWorld.y;\n" +
                 "  float z = vWorld.z;\n" +
                 "  float scale = max(0.45, uIpmScale);\n" +
-                "  float invSpan = 1.0 / (5.4 * scale);\n" +
+                "  float invSpan = 1.0 / (5.2 * scale);\n" +
                 "\n" +
                 "  // Project world point into each of the 4 automotive camera planes (IPM + bowl wall)\n" +
-                "  // Front camera (-Z direction, mounted at z=-1.8)\n" +
-                "  float fDist = max(0.35, (-z - 1.2) + y * 1.45);\n" +
-                "  vec2 pFront = vec2(x * invSpan * 1.35, 0.85 - (fDist * invSpan * 1.65) - y * 0.16);\n" +
+                "  // Start ground projection slightly past bumper/plate edge (0.72 instead of 0.88) for clean surround view\n" +
+                "  float fDist = max(0.30, (-z - 1.35) + y * 1.45);\n" +
+                "  vec2 pFront = vec2(x * invSpan * 1.25, 0.72 - (fDist * invSpan * 1.50) - y * 0.16);\n" +
                 "\n" +
-                "  // Rear camera (+Z direction, mounted at z=+1.8)\n" +
-                "  float rDist = max(0.35, (z - 1.2) + y * 1.45);\n" +
-                "  vec2 pRear = vec2(-x * invSpan * 1.35, 0.85 - (rDist * invSpan * 1.65) - y * 0.16);\n" +
+                "  float rDist = max(0.30, (z - 1.35) + y * 1.45);\n" +
+                "  vec2 pRear = vec2(-x * invSpan * 1.25, 0.72 - (rDist * invSpan * 1.50) - y * 0.16);\n" +
                 "\n" +
-                "  // Left mirror camera (-X direction, mounted at x=-0.85)\n" +
-                "  float lDist = max(0.35, (-x - 0.55) + y * 1.45);\n" +
-                "  vec2 pLeft = vec2(-z * invSpan * 1.15, 0.85 - (lDist * invSpan * 1.75) - y * 0.16);\n" +
+                "  float lDist = max(0.25, (-x - 0.65) + y * 1.45);\n" +
+                "  vec2 pLeft = vec2(-z * invSpan * 1.05, 0.72 - (lDist * invSpan * 1.65) - y * 0.16);\n" +
                 "\n" +
-                "  // Right mirror camera (+X direction, mounted at x=+0.85)\n" +
-                "  float riDist = max(0.35, (x - 0.55) + y * 1.45);\n" +
-                "  vec2 pRight = vec2(z * invSpan * 1.15, 0.85 - (riDist * invSpan * 1.75) - y * 0.16);\n" +
+                "  float riDist = max(0.25, (x - 0.65) + y * 1.45);\n" +
+                "  vec2 pRight = vec2(z * invSpan * 1.05, 0.72 - (riDist * invSpan * 1.65) - y * 0.16);\n" +
                 "\n" +
                 "  // Smooth 4-diagonal Seam Blending weights (Alpha Feathering across +/-45 deg & +/-135 deg)\n" +
                 "  // Normalized anisotropic aspect (car is longer along Z than X)\n" +
@@ -154,21 +157,29 @@ public class StitchBowlRenderer {
         return ext +
                 "precision highp float;\n" +
                 "uniform " + sampler + " uTex;\n" +
-                "uniform float uQuadIdx;\n" +  // -1 = full frame, 0..3 = quadrant
+                "uniform float uQuadIdx;\n" +  // -1 = full frame, 0..3 = slot
                 "uniform float uFisheyeK1;\n" +
                 "uniform float uExposure;\n" +
                 "uniform float uCrop;\n" +
+                "uniform float uLayout1x4;\n" +
+                "uniform float uMirrorX;\n" +
+                "uniform float uFlipY;\n" +
                 "varying vec2 vUv;\n" +
                 "void main() {\n" +
-                "  vec2 centered = (vUv - 0.5) * 2.0;\n" +
+                "  vec2 rawUv = vec2((uMirrorX > 0.5) ? (1.0 - vUv.x) : vUv.x, (uFlipY > 0.5) ? (1.0 - vUv.y) : vUv.y);\n" +
+                "  vec2 centered = (rawUv - 0.5) * 2.0;\n" +
                 "  float r2 = dot(centered, centered);\n" +
-                "  float d = 1.0 + (uFisheyeK1 * 0.72) * r2;\n" +
+                "  float d = 1.0 + (uFisheyeK1 * 0.65) * r2;\n" +
                 "  vec2 uv = (centered / max(0.4, d)) * 0.5 + 0.5;\n" +
                 "  uv = clamp(uv, vec2(uCrop), vec2(1.0 - uCrop));\n" +
                 "  if (uQuadIdx >= 0.0) {\n" +
-                "    float col = mod(uQuadIdx, 2.0);\n" +
-                "    float row = floor(uQuadIdx * 0.5);\n" +
-                "    uv = vec2(col * 0.5 + uv.x * 0.5, row * 0.5 + uv.y * 0.5);\n" +
+                "    if (uLayout1x4 > 0.5) {\n" +
+                "      uv = vec2(uv.x, (uQuadIdx + uv.y) * 0.25);\n" +
+                "    } else {\n" +
+                "      float col = mod(uQuadIdx, 2.0);\n" +
+                "      float row = floor(uQuadIdx * 0.5);\n" +
+                "      uv = vec2(col * 0.5 + uv.x * 0.5, row * 0.5 + uv.y * 0.5);\n" +
+                "    }\n" +
                 "  }\n" +
                 "  vec3 rgb = clamp(texture2D(uTex, uv).rgb * uExposure, 0.0, 1.0);\n" +
                 "  gl_FragColor = vec4(rgb, 1.0);\n" +
@@ -223,6 +234,7 @@ public class StitchBowlRenderer {
     private FloatBuffer quadVbo;
 
     private volatile int feedMode = FEED_NONE;
+    private volatile boolean oesAuto1x4Vertical = true;
     private volatile StitchConfig config = new StitchConfig();
 
     public void initGl() {
@@ -278,6 +290,17 @@ public class StitchBowlRenderer {
         if (cfg != null) this.config = cfg;
     }
 
+    public void setOesAuto1x4Vertical(boolean is1x4) {
+        this.oesAuto1x4Vertical = is1x4;
+    }
+
+    private boolean isEffective1x4() {
+        if (feedMode == FEED_DEMO_2X2) return false;
+        if (config.layoutMode == StitchConfig.LAYOUT_1X4_VERT) return true;
+        if (config.layoutMode == StitchConfig.LAYOUT_2X2_GRID) return false;
+        return oesAuto1x4Vertical;
+    }
+
     public void updateYuvFrame(byte[] nv21, int w, int h) {
         if (nv21 == null || w <= 0 || h <= 0) return;
         int need = w * h * 3 / 2;
@@ -325,7 +348,11 @@ public class StitchBowlRenderer {
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSeamBlend"), config.seamBlend);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uExposure"), config.exposureGain);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uCrop"), config.cropMargin);
-        int[] qm = config.getQuadMap();
+        boolean use1x4 = isEffective1x4();
+        boolean isDemo = (feedMode == FEED_DEMO_2X2);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uLayout1x4"), use1x4 ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFlipY"), (!isDemo && config.flipVertical) ? 1f : 0f);
+        int[] qm = config.getSlotMap(use1x4, isDemo);
         GLES20.glUniform4f(GLES20.glGetUniformLocation(prog, "uQuadMap"), qm[0], qm[1], qm[2], qm[3]);
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -373,9 +400,11 @@ public class StitchBowlRenderer {
             drawFullscreenQuad(progSingleYuv);
         } else {
             boolean useOes = (feedMode == FEED_OES_2X2);
+            boolean use1x4 = isEffective1x4();
+            boolean isDemo = (feedMode == FEED_DEMO_2X2);
             int prog = useOes ? progSingleOes : progSingle2d;
             GLES20.glUseProgram(prog);
-            int[] qm = config.getQuadMap();
+            int[] qm = config.getSlotMap(use1x4, isDemo);
             int dirIdx = Math.max(0, Math.min(3, direction));
             float qIdx = (float) qm[dirIdx];
 
@@ -383,6 +412,9 @@ public class StitchBowlRenderer {
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFisheyeK1"), config.fisheyeK1);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uExposure"), config.exposureGain);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uCrop"), config.cropMargin);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uLayout1x4"), use1x4 ? 1f : 0f);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uMirrorX"), (dirIdx == 1 && config.mirrorRear) ? 1f : 0f);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uFlipY"), (!isDemo && config.flipVertical) ? 1f : 0f);
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             if (useOes) {
