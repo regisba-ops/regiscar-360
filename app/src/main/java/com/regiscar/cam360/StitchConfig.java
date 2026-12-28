@@ -59,6 +59,7 @@ public class StitchConfig {
     public int quadPreset = 0;
     public boolean mirrorRear = true;
     public boolean flipVertical = false;
+    public boolean useRealisticCar = true;     // true = Photorealistic car sprites (Honda Fit 2007 Prata), false = 3D model
     public boolean autoOpenOnReverse = true;   // Auto-open RegisCar 360 on K4811 reverse gear (R)
     public int reverseExitFrontSec = 0;        // 0 = exit immediately when leaving R, 5 = show Front camera 5s then exit
 
@@ -239,6 +240,7 @@ public class StitchConfig {
             c.quadPreset = sp.getInt("quadPreset", 0);
             c.mirrorRear = sp.getBoolean("mirrorRear", true);
             c.flipVertical = sp.getBoolean("flipVertical", false);
+            c.useRealisticCar = sp.getBoolean("useRealisticCar", true);
             c.autoOpenOnReverse = sp.getBoolean("autoOpenOnReverse", true);
             c.reverseExitFrontSec = sp.getInt("reverseExitFrontSec", 0);
             c.fisheyeK1 = sp.getFloat("fisheyeK1", 0.36f);
@@ -274,6 +276,7 @@ public class StitchConfig {
                     .putInt("quadPreset", quadPreset)
                     .putBoolean("mirrorRear", mirrorRear)
                     .putBoolean("flipVertical", flipVertical)
+                    .putBoolean("useRealisticCar", useRealisticCar)
                     .putBoolean("autoOpenOnReverse", autoOpenOnReverse)
                     .putInt("reverseExitFrontSec", reverseExitFrontSec)
                     .putFloat("fisheyeK1", fisheyeK1)

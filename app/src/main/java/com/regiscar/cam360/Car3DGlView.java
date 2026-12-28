@@ -1,11 +1,14 @@
 package com.regiscar.cam360;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
+import android.opengl.GLUtils;
 import android.opengl.Matrix;
 import android.view.MotionEvent;
 
@@ -60,7 +63,7 @@ public class Car3DGlView extends GLSurfaceView {
         } else {
             setEGLConfigChooser(8, 8, 8, 8, 16, 0);
         }
-        renderer = new AvmRenderer(transparentBg, new SurfaceReadyListener() {
+        renderer = new AvmRenderer(context.getApplicationContext(), transparentBg, new SurfaceReadyListener() {
             @Override public void onOesSurfaceTextureReady(final SurfaceTexture st) {
                 post(new Runnable() {
                     @Override public void run() {
@@ -152,6 +155,12 @@ public class Car3DGlView extends GLSurfaceView {
     public void setHazardLights(final boolean on) {
         queueEvent(new Runnable() {
             @Override public void run() { renderer.hazardLights = on; }
+        });
+    }
+
+    public void setRealisticCarMode(final boolean realistic) {
+        queueEvent(new Runnable() {
+            @Override public void run() { renderer.realisticCarMode = realistic; }
         });
     }
 
@@ -258,6 +267,52 @@ public class Car3DGlView extends GLSurfaceView {
         private int program;
         private int hMVP, hModel, hPos, hNorm, hColor, hCamPos, hShiny, hUnlit;
 
+        // Photorealistic Multi-Angle Sprite Pipeline (Honda Fit 2007 Prata RGBA textures!)
+        private static final String SPRITE_VERT =
+                "uniform mat4 uMVP;\n" +
+                "attribute vec3 aPos;\n" +
+                "attribute vec2 aUv;\n" +
+                "varying vec2 vUv;\n" +
+                "void main() {\n" +
+                "  vUv = aUv;\n" +
+                "  gl_Position = uMVP * vec4(aPos, 1.0);\n" +
+                "}\n";
+
+        private static final String SPRITE_FRAG =
+                "precision mediump float;\n" +
+                "uniform sampler2D uTex;\n" +
+                "uniform float uAlpha;\n" +
+                "uniform float uFlipX;\n" +
+                "varying vec2 vUv;\n" +
+                "void main() {\n" +
+                "  vec2 uv = vec2((uFlipX > 0.5) ? (1.0 - vUv.x) : vUv.x, vUv.y);\n" +
+                "  vec4 c = texture2D(uTex, uv);\n" +
+                "  if (c.a < 0.02) discard;\n" +
+                "  gl_FragColor = vec4(c.rgb, c.a * uAlpha);\n" +
+                "}\n";
+
+        private static final int TEX_TOP = 0;
+        private static final int TEX_3D_FRONT = 1;
+        private static final int TEX_3D_REAR = 2;
+        private static final int TEX_FRONT = 3;
+        private static final int TEX_REAR = 4;
+        private static final int TEX_LEFT = 5;
+        private static final int TEX_RIGHT = 6;
+
+        private final Context appCtx;
+        private int spriteProg;
+        private int shMVP, shPos, shUv, shTex, shAlpha, shFlipX;
+        private final int[] fitTexIds = new int[7];
+        private final float[] fitTexAspects = new float[]{0.54f, 1.50f, 1.50f, 1.32f, 1.32f, 1.85f, 1.85f};
+        private boolean fitTexturesLoaded = false;
+        private FloatBuffer topSpriteVbo;
+        private FloatBuffer ndcSpriteVbo;
+        private final float[] identityM = new float[16];
+        private final float[] spriteM = new float[16];
+
+        private volatile boolean realisticCarMode = true;
+        private volatile boolean hasRealisticForCurrentCar = true;
+
         private final boolean transparentBg;
         private final SurfaceReadyListener surfaceReadyCb;
         private final StitchBowlRenderer stitchBowl = new StitchBowlRenderer();
@@ -298,9 +353,11 @@ public class Car3DGlView extends GLSurfaceView {
         private final float[] modelM = new float[16];
         private final float[] mvpM = new float[16];
 
-        AvmRenderer(boolean transparentBg, SurfaceReadyListener surfaceReadyCb) {
+        AvmRenderer(Context appCtx, boolean transparentBg, SurfaceReadyListener surfaceReadyCb) {
+            this.appCtx = appCtx;
             this.transparentBg = transparentBg;
             this.surfaceReadyCb = surfaceReadyCb;
+            Matrix.setIdentityM(identityM, 0);
         }
 
         SurfaceTexture getOesSurfaceTexture() {
@@ -328,6 +385,13 @@ public class Car3DGlView extends GLSurfaceView {
             this.paintR = Color.red(p.paintColor) / 255f;
             this.paintG = Color.green(p.paintColor) / 255f;
             this.paintB = Color.blue(p.paintColor) / 255f;
+            String id = p.id != null ? p.id.toLowerCase(java.util.Locale.US) : "";
+            String nm = p.name != null ? p.name.toLowerCase(java.util.Locale.US) : "";
+            this.hasRealisticForCurrentCar = id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007");
+        }
+
+        private boolean shouldUseRealisticCar() {
+            return realisticCarMode && hasRealisticForCurrentCar && fitTexturesLoaded;
         }
 
         void setViewMode(int mode) {
@@ -383,6 +447,8 @@ public class Car3DGlView extends GLSurfaceView {
             roundedBody = createRoundedCarBodyMesh();
             wheelCyl = createWheelCylinderMesh(20);
             cabinTrap = createRoundedCabinMesh();
+
+            initRealisticSpritePipeline();
 
             stitchBowl.initGl();
             if (surfaceReadyCb != null && stitchBowl.getOesSurfaceTexture() != null) {
@@ -448,7 +514,11 @@ public class Car3DGlView extends GLSurfaceView {
             }
             drawRadarAndViewCone();
             drawSteeringGuidelines(true);
-            drawCar3D();
+            if (shouldUseRealisticCar()) {
+                drawRealisticCarTopDown();
+            } else {
+                drawCar3D();
+            }
 
             // --- VIEWPORT 2 (RIGHT 66%): MULTI-ANGLE 3D BOWL OR SINGLE LIVE CAMERA ---
             GLES20.glViewport(splitX, 0, rightW, screenH);
@@ -475,7 +545,8 @@ public class Car3DGlView extends GLSurfaceView {
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
                 drawSteeringGuidelines(false);
                 if (!isSingleCamAngle) {
-                    drawCar3D();
+                    if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                    else drawCar3D();
                 }
             } else if (stitchBowl.hasStitchedBowl() && isSingleCamAngle) {
                 // Full-screen fisheye-undistorted single camera view (Front/Rear/Left/Right) + 3D steering lines!
@@ -485,12 +556,13 @@ public class Car3DGlView extends GLSurfaceView {
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
                 drawSteeringGuidelines(false);
             } else if (stitchBowl.hasStitchedBowl()) {
-                // Full 360° 3D Curved Bowl Image Stitching wrapped around the 3D Garage car!
+                // Full 360° 3D Curved Bowl Image Stitching wrapped around the car!
                 stitchBowl.drawStitchedBowl(vpM, false);
                 GLES20.glUseProgram(program);
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
                 drawSteeringGuidelines(false);
-                drawCar3D();
+                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                else drawCar3D();
             } else {
                 GLES20.glUseProgram(program);
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
@@ -498,8 +570,184 @@ public class Car3DGlView extends GLSurfaceView {
                     drawParkingGround(false);
                 }
                 drawSteeringGuidelines(false);
-                drawCar3D();
+                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                else drawCar3D();
             }
+        }
+
+        private void initRealisticSpritePipeline() {
+            spriteProg = buildProgram(SPRITE_VERT, SPRITE_FRAG);
+            shMVP = GLES20.glGetUniformLocation(spriteProg, "uMVP");
+            shTex = GLES20.glGetUniformLocation(spriteProg, "uTex");
+            shAlpha = GLES20.glGetUniformLocation(spriteProg, "uAlpha");
+            shFlipX = GLES20.glGetUniformLocation(spriteProg, "uFlipX");
+            shPos = GLES20.glGetAttribLocation(spriteProg, "aPos");
+            shUv = GLES20.glGetAttribLocation(spriteProg, "aUv");
+
+            // Horizontal quad in 3D ground plane for Bird's-Eye Top-Down view (Front points toward -Z!)
+            float hw = 1.06f;
+            float hl = 2.02f;
+            float y = 0.055f;
+            float[] topVerts = new float[]{
+                    -hw, y, -hl,  0f, 0f,
+                     hw, y, -hl,  1f, 0f,
+                    -hw, y,  hl,  0f, 1f,
+                     hw, y,  hl,  1f, 1f
+            };
+            topSpriteVbo = ByteBuffer.allocateDirect(topVerts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            topSpriteVbo.put(topVerts).position(0);
+
+            // Unit centered quad in XY plane for right-viewport photorealistic multi-angle car render
+            float[] ndcVerts = new float[]{
+                    -1f,  1f, 0f,  0f, 0f,
+                     1f,  1f, 0f,  1f, 0f,
+                    -1f, -1f, 0f,  0f, 1f,
+                     1f, -1f, 0f,  1f, 1f
+            };
+            ndcSpriteVbo = ByteBuffer.allocateDirect(ndcVerts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            ndcSpriteVbo.put(ndcVerts).position(0);
+
+            int[] resIds = new int[]{
+                    R.drawable.fit2007_top,
+                    R.drawable.fit2007_3d_front,
+                    R.drawable.fit2007_3d_rear,
+                    R.drawable.fit2007_front,
+                    R.drawable.fit2007_rear,
+                    R.drawable.fit2007_left,
+                    R.drawable.fit2007_right
+            };
+            GLES20.glGenTextures(7, fitTexIds, 0);
+            int okCount = 0;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            for (int i = 0; i < resIds.length; i++) {
+                try {
+                    Bitmap bmp = BitmapFactory.decodeResource(appCtx.getResources(), resIds[i], opts);
+                    if (bmp != null) {
+                        fitTexAspects[i] = bmp.getWidth() / (float) Math.max(1, bmp.getHeight());
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fitTexIds[i]);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0);
+                        bmp.recycle();
+                        okCount++;
+                    }
+                } catch (Exception ignored) {}
+            }
+            fitTexturesLoaded = (okCount == 7);
+        }
+
+        private void drawRealisticCarTopDown() {
+            // Soft dark contact shadow directly underneath the photorealistic top-down Honda Fit
+            GLES20.glUseProgram(program);
+            drawPart(unitBox, 0f, 0.012f, 0f, 1.88f, 0.01f, 3.82f, 0f, 0f, 0f,
+                    0.02f, 0.03f, 0.05f, transparentChassis ? 0.22f : 0.72f, 0f, true);
+
+            GLES20.glUseProgram(spriteProg);
+            GLES20.glUniformMatrix4fv(shMVP, 1, false, vpM, 0);
+            GLES20.glUniform1f(shAlpha, transparentChassis ? 0.42f : 1.0f);
+            GLES20.glUniform1f(shFlipX, 0f);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fitTexIds[TEX_TOP]);
+            GLES20.glUniform1i(shTex, 0);
+
+            if (shPos >= 0 && shUv >= 0) {
+                topSpriteVbo.position(0);
+                GLES20.glEnableVertexAttribArray(shPos);
+                GLES20.glVertexAttribPointer(shPos, 3, GLES20.GL_FLOAT, false, 20, topSpriteVbo);
+                topSpriteVbo.position(3);
+                GLES20.glEnableVertexAttribArray(shUv);
+                GLES20.glVertexAttribPointer(shUv, 2, GLES20.GL_FLOAT, false, 20, topSpriteVbo);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+                GLES20.glDisableVertexAttribArray(shPos);
+                GLES20.glDisableVertexAttribArray(shUv);
+            }
+
+            // Blinking amber turn-signal / hazard dots on the 4 corners when active
+            boolean blinkOn = (((int) (pulseTime * 3.8f)) % 2) == 0;
+            boolean leftBlink = blinkOn && (hazardLights || viewMode == VIEW_LEFT || curSteerDeg < -6f);
+            boolean rightBlink = blinkOn && (hazardLights || viewMode == VIEW_RIGHT || curSteerDeg > 6f);
+            if (leftBlink || rightBlink) {
+                GLES20.glUseProgram(program);
+                if (leftBlink) {
+                    drawPart(unitBox, -0.78f, 0.08f, -1.78f, 0.16f, 0.02f, 0.16f, 0f, 0f, 0f, 1f, 0.62f, 0.05f, 1f, 0f, true);
+                    drawPart(unitBox, -0.78f, 0.08f,  1.78f, 0.16f, 0.02f, 0.16f, 0f, 0f, 0f, 1f, 0.62f, 0.05f, 1f, 0f, true);
+                }
+                if (rightBlink) {
+                    drawPart(unitBox, 0.78f, 0.08f, -1.78f, 0.16f, 0.02f, 0.16f, 0f, 0f, 0f, 1f, 0.62f, 0.05f, 1f, 0f, true);
+                    drawPart(unitBox, 0.78f, 0.08f,  1.78f, 0.16f, 0.02f, 0.16f, 0f, 0f, 0f, 1f, 0.62f, 0.05f, 1f, 0f, true);
+                }
+            }
+        }
+
+        private void drawRealisticCarRightViewport(int vpW, int vpH) {
+            // Map current 360° orbit yaw (0=Rear, 90=Right, 180=Front, 270=Left) to 8 crisp photorealistic angles!
+            float yaw = ((curYaw % 360f) + 360f) % 360f;
+            int texIdx;
+            boolean flipX = false;
+
+            if (viewMode == VIEW_DUAL_CURB) {
+                texIdx = TEX_TOP;
+            } else if (yaw >= 335f || yaw < 25f) {
+                texIdx = TEX_REAR;
+            } else if (yaw >= 25f && yaw < 70f) {
+                texIdx = TEX_3D_REAR;
+            } else if (yaw >= 70f && yaw < 120f) {
+                texIdx = TEX_RIGHT;
+            } else if (yaw >= 120f && yaw < 162f) {
+                texIdx = TEX_3D_FRONT;
+                flipX = true; // Front-right 3/4 view!
+            } else if (yaw >= 162f && yaw < 198f) {
+                texIdx = TEX_FRONT;
+            } else if (yaw >= 198f && yaw < 245f) {
+                texIdx = TEX_3D_FRONT; // Front-left 3/4 view!
+            } else if (yaw >= 245f && yaw < 292f) {
+                texIdx = TEX_LEFT;
+            } else {
+                texIdx = TEX_3D_REAR;
+                flipX = true; // Rear-left 3/4 view!
+            }
+
+            float vpAspect = vpW / (float) Math.max(1, vpH);
+            float imgAspect = fitTexAspects[texIdx];
+            float targetH = (texIdx == TEX_TOP) ? 0.72f : ((texIdx == TEX_FRONT || texIdx == TEX_REAR) ? 0.64f : 0.68f);
+            float scaleY = targetH;
+            float scaleX = targetH * (imgAspect / vpAspect);
+            if (scaleX > 0.78f) {
+                float k = 0.78f / scaleX;
+                scaleX *= k;
+                scaleY *= k;
+            }
+
+            float offsetY = (texIdx == TEX_TOP) ? 0.0f : -0.06f;
+
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+            GLES20.glUseProgram(spriteProg);
+            Matrix.setIdentityM(spriteM, 0);
+            Matrix.translateM(spriteM, 0, 0f, offsetY, 0f);
+            Matrix.scaleM(spriteM, 0, scaleX, scaleY, 1f);
+            GLES20.glUniformMatrix4fv(shMVP, 1, false, spriteM, 0);
+            GLES20.glUniform1f(shAlpha, transparentChassis ? 0.42f : 1.0f);
+            GLES20.glUniform1f(shFlipX, flipX ? 1f : 0f);
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fitTexIds[texIdx]);
+            GLES20.glUniform1i(shTex, 0);
+
+            if (shPos >= 0 && shUv >= 0) {
+                ndcSpriteVbo.position(0);
+                GLES20.glEnableVertexAttribArray(shPos);
+                GLES20.glVertexAttribPointer(shPos, 3, GLES20.GL_FLOAT, false, 20, ndcSpriteVbo);
+                ndcSpriteVbo.position(3);
+                GLES20.glEnableVertexAttribArray(shUv);
+                GLES20.glVertexAttribPointer(shUv, 2, GLES20.GL_FLOAT, false, 20, ndcSpriteVbo);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+                GLES20.glDisableVertexAttribArray(shPos);
+                GLES20.glDisableVertexAttribArray(shUv);
+            }
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST);
         }
 
         private void drawParkingGround(boolean topDown) {

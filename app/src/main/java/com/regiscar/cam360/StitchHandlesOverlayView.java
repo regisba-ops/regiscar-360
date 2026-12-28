@@ -1,6 +1,8 @@
 package com.regiscar.cam360;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
@@ -53,8 +55,11 @@ public class StitchHandlesOverlayView extends View {
     private final Paint pillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint carFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint carStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path tmpPath = new Path();
     private final RectF tmpRect = new RectF();
+    private Bitmap fitTopBmp;
+    private boolean showRealisticTopCar = true;
 
     public StitchHandlesOverlayView(Context context) {
         super(context);
@@ -83,6 +88,14 @@ public class StitchHandlesOverlayView extends View {
         carStrokePaint.setStyle(Paint.Style.STROKE);
         carStrokePaint.setStrokeWidth(2.0f * d);
         carStrokePaint.setColor(Color.parseColor("#CCFFFFFF"));
+        try {
+            fitTopBmp = BitmapFactory.decodeResource(context.getResources(), R.drawable.fit2007_top);
+        } catch (Exception ignored) {}
+    }
+
+    public void setShowRealisticTopCar(boolean show) {
+        this.showRealisticTopCar = show;
+        invalidate();
     }
 
     public void setConfig(StitchConfig cfg) {
@@ -159,13 +172,19 @@ public class StitchHandlesOverlayView extends View {
     }
 
     private void drawCarReferenceFootprint(Canvas canvas, float d) {
-        float left = wxToSx(-0.88f);
-        float right = wxToSx(0.88f);
-        float top = wyToSy(1.95f);
-        float bottom = wyToSy(-1.95f);
+        float left = wxToSx(-0.96f);
+        float right = wxToSx(0.96f);
+        float top = wyToSy(2.02f);
+        float bottom = wyToSy(-2.02f);
         tmpRect.set(left, top, right, bottom);
-        float r = 16f * d;
 
+        if (showRealisticTopCar && config != null && config.useRealisticCar && fitTopBmp != null) {
+            bmpPaint.setAlpha(235);
+            canvas.drawBitmap(fitTopBmp, null, tmpRect, bmpPaint);
+            return;
+        }
+
+        float r = 16f * d;
         canvas.drawRoundRect(tmpRect, r, r, carFillPaint);
         canvas.drawRoundRect(tmpRect, r, r, carStrokePaint);
 

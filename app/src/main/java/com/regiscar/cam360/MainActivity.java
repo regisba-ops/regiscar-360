@@ -424,12 +424,19 @@ public class MainActivity extends Activity {
         super.onResume();
         ui.removeCallbacks(seekTicker);
         ui.post(seekTicker);
-        // Re-sync active car from RegisCar Launcher Garage whenever returning to app
+        // Re-sync active car & trip computer plate from RegisCar Launcher whenever returning to app
         CarProfileSync.Car3DProfile synced = CarProfileSync.loadActiveCarProfile();
         if (synced != null) {
             activeCarProfile = synced;
-            if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+            if (car3dView != null) {
+                car3dView.setCarProfile(activeCarProfile);
+                car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
+            }
             update360HudLabel();
+        }
+        String bordoPlate = PlateGenerator.readSavedRegisCarPlate();
+        if (!TextUtils.isEmpty(bordoPlate) && PlateGenerator.hasSyncedPlateFromTripComputer()) {
+            plateText = bordoPlate;
         }
         if (car3dView != null) {
             try { car3dView.onResume(); } catch (Exception ignored) {}
@@ -651,6 +658,7 @@ public class MainActivity extends Activity {
         car3dView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         car3dView.setCarProfile(activeCarProfile);
+        car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
         car3dView.setViewMode(active360ViewMode);
         car3dView.setDoorsOpen(doorsOpen360);
         car3dView.setTransparentChassis(transparentChassis360);
@@ -808,6 +816,13 @@ public class MainActivity extends Activity {
         rebuild360BottomDock();
     }
 
+    private boolean isActiveCarHondaFit2007() {
+        if (activeCarProfile == null) return true;
+        String id = activeCarProfile.id != null ? activeCarProfile.id.toLowerCase(Locale.US) : "";
+        String nm = activeCarProfile.name != null ? activeCarProfile.name.toLowerCase(Locale.US) : "";
+        return id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007");
+    }
+
     private void update360HudLabel() {
         if (tv360CarHud == null || activeCarProfile == null) return;
         String modeName;
@@ -821,7 +836,9 @@ public class MainActivity extends Activity {
             case Car3DGlView.VIEW_ORBIT_AUTO: modeName = "Giro 360° Automático"; break;
             default: modeName = "3D Frontal"; break;
         }
-        tv360CarHud.setText(activeCarProfile.name + " (" + activeCarProfile.getBodyLabel() + ")  •  " + modeName + "  •  Arraste 360°");
+        String visualTag = (stitchConfig != null && stitchConfig.useRealisticCar && isActiveCarHondaFit2007())
+                ? "Foto Realista" : "Modelo 3D";
+        tv360CarHud.setText(activeCarProfile.name + " [" + visualTag + "]  •  " + modeName + "  •  Arraste 360°");
     }
 
     private void rebuild360BottomDock() {
@@ -856,6 +873,29 @@ public class MainActivity extends Activity {
             });
             dock360Bar.addView(b);
         }
+
+        // Toggle Realistic Photo vs 3D Model (Honda Fit 2007 Prata photorealistic multi-angle sprites!)
+        boolean realOn = (stitchConfig != null && stitchConfig.useRealisticCar && isActiveCarHondaFit2007());
+        Button bReal = makeBtn(realOn ? "★ Realista" : "◆ Modo 3D",
+                realOn ? ACCENT : BTN, realOn ? BG : ACCENT);
+        bReal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bReal.setLayoutParams(lpWeight(1.05f, 5));
+        bReal.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!isActiveCarHondaFit2007()) {
+                    Toast.makeText(MainActivity.this,
+                            "Fotos realistas disponíveis inicialmente para Honda Fit 2007 Prata (selecione-o em Carro)",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                stitchConfig.useRealisticCar = !stitchConfig.useRealisticCar;
+                stitchConfig.save(MainActivity.this);
+                if (car3dView != null) car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
+                rebuild360BottomDock();
+                update360HudLabel();
+            }
+        });
+        dock360Bar.addView(bReal);
 
         // Toggle Transparent Chassis
         Button bChassi = makeBtn(transparentChassis360 ? "Chassi ON" : "Chassi",
@@ -1303,7 +1343,10 @@ public class MainActivity extends Activity {
 
     private void applyStitchConfigLive() {
         stitchConfig.save(this);
-        if (car3dView != null) car3dView.setStitchConfig(stitchConfig);
+        if (car3dView != null) {
+            car3dView.setStitchConfig(stitchConfig);
+            car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
+        }
     }
 
     private void startStitchFeedFor360() {
@@ -1523,6 +1566,7 @@ public class MainActivity extends Activity {
         calibOverlayView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         calibOverlayView.setConfig(stitchConfig);
+        calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
         calibOverlayView.setSelection(calibSelectedCam, calibSelectedCorner);
         calibOverlayView.setListener(new StitchHandlesOverlayView.HandleListener() {
             @Override public void onSelectionChanged(int camIdx, int cornerIdx) {
@@ -2885,6 +2929,12 @@ public class MainActivity extends Activity {
 
     // ---- TAB 2: 3D LICENSE PLATE EDITOR ----
     private void renderPlateTab() {
+        // Always pull latest saved plate from RegisCar Launcher Trip Computer (/sdcard/RegisCar/veiculo.json)!
+        boolean syncedFromBordo = PlateGenerator.hasSyncedPlateFromTripComputer();
+        if (syncedFromBordo) {
+            plateText = PlateGenerator.readSavedRegisCarPlate();
+        }
+
         LinearLayout split = new LinearLayout(this);
         split.setOrientation(LinearLayout.HORIZONTAL);
         split.setLayoutParams(new FrameLayout.LayoutParams(
@@ -2930,9 +2980,11 @@ public class MainActivity extends Activity {
         right.setLayoutParams(rLp);
 
         TextView lbl1 = new TextView(this);
-        lbl1.setText("DIGITE A PLACA DO SEU CARRO");
-        lbl1.setTextColor(TXT2);
-        lbl1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lbl1.setText(syncedFromBordo
+                ? ("✓ PLACA CARREGADA DO COMPUTADOR DE BORDO (" + plateText + ")")
+                : "DIGITE A PLACA DO SEU CARRO (OU CADASTRE NO COMPUTADOR DE BORDO)");
+        lbl1.setTextColor(syncedFromBordo ? GREEN : TXT2);
+        lbl1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         lbl1.setTypeface(null, Typeface.BOLD);
         right.addView(lbl1);
 
@@ -3043,8 +3095,23 @@ public class MainActivity extends Activity {
         botRow.setOrientation(LinearLayout.HORIZONTAL);
         botRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
 
+        Button bSyncBordo = makeBtn("↻ Buscar do Bordo", BTN, GREEN);
+        bSyncBordo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bSyncBordo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (PlateGenerator.hasSyncedPlateFromTripComputer()) {
+                    String p = PlateGenerator.readSavedRegisCarPlate();
+                    edPlate.setText(p);
+                    updatePreview.run();
+                    Toast.makeText(MainActivity.this, "Placa carregada do Computador de Bordo: " + p, Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "Nenhuma placa cadastrada ainda em Config. → Meu Veículo no Launcher.", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+
         Button bRestore = makeBtn("Restaurar Original", BTN, AMBER);
-        bRestore.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bRestore.setLayoutParams(lpWeight(1f, 6));
         bRestore.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (PlateGenerator.restoreOriginalPlate()) {
@@ -3056,10 +3123,11 @@ public class MainActivity extends Activity {
         });
 
         Button bTest360 = makeBtn("Abrir 360° Agora", BTN, ACCENT);
-        bTest360.setLayoutParams(lpWeight(1f, 8));
+        bTest360.setLayoutParams(lpWeight(1f, 6));
         bTest360.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { launchNative360App(); }
         });
+        botRow.addView(bSyncBordo);
         botRow.addView(bRestore);
         botRow.addView(bTest360);
         right.addView(botRow);

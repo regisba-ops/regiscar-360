@@ -39,22 +39,55 @@ public class PlateGenerator {
     }
 
     public static String readSavedRegisCarPlate() {
+        // 1. Primary source: RegisCar Launcher Trip Computer (/sdcard/RegisCar/veiculo.json)
         try {
-            File f = new File(Environment.getExternalStorageDirectory(), "RegisCar/trip_computer.json");
-            if (!f.exists()) return "ABC1D23";
-            BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            br.close();
-            JSONObject obj = new JSONObject(sb.toString());
-            JSONObject v = obj.optJSONObject("vehicle");
-            if (v != null) {
-                String p = v.optString("plate", "").trim().toUpperCase(Locale.US);
+            File f = new File(Environment.getExternalStorageDirectory(), "RegisCar/veiculo.json");
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                JSONObject obj = new JSONObject(sb.toString());
+                String p = obj.optString("plate", "").trim().toUpperCase(Locale.US);
                 if (!p.isEmpty()) return p;
             }
         } catch (Exception ignored) {}
+
+        // 2. Legacy fallback: /sdcard/RegisCar/trip_computer.json
+        try {
+            File f = new File(Environment.getExternalStorageDirectory(), "RegisCar/trip_computer.json");
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                JSONObject obj = new JSONObject(sb.toString());
+                JSONObject v = obj.optJSONObject("vehicle");
+                if (v != null) {
+                    String p = v.optString("plate", "").trim().toUpperCase(Locale.US);
+                    if (!p.isEmpty()) return p;
+                }
+            }
+        } catch (Exception ignored) {}
         return "ABC1D23";
+    }
+
+    public static boolean hasSyncedPlateFromTripComputer() {
+        try {
+            File f = new File(Environment.getExternalStorageDirectory(), "RegisCar/veiculo.json");
+            if (f.exists() && f.length() > 5) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                JSONObject obj = new JSONObject(sb.toString());
+                return !obj.optString("plate", "").trim().isEmpty();
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     /**
