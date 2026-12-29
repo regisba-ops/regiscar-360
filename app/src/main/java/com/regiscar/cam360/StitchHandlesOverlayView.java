@@ -462,4 +462,13 @@ public class StitchHandlesOverlayView extends View {
         }
         return best;
     }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        if (fitTopBmp != null && !fitTopBmp.isRecycled()) {
+            fitTopBmp.recycle();
+            fitTopBmp = null;
+        }
+    }
 }

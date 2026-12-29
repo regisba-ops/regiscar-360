@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     private UpdateManager updateManager;
     private LiveCameraController liveCam;
     private AvmSharedCameraClient avmBridge;
+    private Bitmap lastLiveAvmBitmap = null;
     private StitchConfig stitchConfig;
 
     // 360 3D Simulator + GPU Image Stitching state (synced with Garage)
@@ -291,13 +292,22 @@ public class MainActivity extends Activity {
                                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                                 yuv.compressToJpeg(new android.graphics.Rect(0, 0, fw, fh), 75, baos);
                                 byte[] jpg = baos.toByteArray();
-                                final Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                                BitmapFactory.Options decOpts = new BitmapFactory.Options();
+                                decOpts.inPreferredConfig = Bitmap.Config.RGB_565;
+                                decOpts.inSampleSize = (fw > 960 || fh > 960) ? 2 : 1;
+                                final Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length, decOpts);
                                 if (bmp != null) {
                                     ui.post(new Runnable() {
                                         @Override public void run() {
                                             if (liveAvmImage != null && activeTab == TAB_LIVE) {
                                                 liveAvmImage.setVisibility(View.VISIBLE);
                                                 liveAvmImage.setImageBitmap(bmp);
+                                                if (lastLiveAvmBitmap != null && lastLiveAvmBitmap != bmp && !lastLiveAvmBitmap.isRecycled()) {
+                                                    lastLiveAvmBitmap.recycle();
+                                                }
+                                                lastLiveAvmBitmap = bmp;
+                                            } else {
+                                                bmp.recycle();
                                             }
                                             convertingLiveAvm = false;
                                         }
@@ -3332,9 +3342,7 @@ public class MainActivity extends Activity {
                     ImageView iv = new ImageView(this);
                     iv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
                     iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inSampleSize = 2;
-                    Bitmap b = BitmapFactory.decodeFile(pic.file.getAbsolutePath(), opts);
+                    Bitmap b = decodeSampledFile(pic.file.getAbsolutePath(), 320, true);
                     if (b != null) iv.setImageBitmap(b);
                     tile.addView(iv);
 
@@ -3366,7 +3374,7 @@ public class MainActivity extends Activity {
         ImageView iv = new ImageView(this);
         iv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        Bitmap b = BitmapFactory.decodeFile(pic.file.getAbsolutePath());
+        Bitmap b = decodeSampledFile(pic.file.getAbsolutePath(), 1024, true);
         if (b != null) iv.setImageBitmap(b);
         box.addView(iv);
 
@@ -3662,14 +3670,22 @@ public class MainActivity extends Activity {
         addMarginStart(btnSnap, 8);
         btnSnap.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (liveAvmImage != null && liveAvmImage.getVisibility() == View.VISIBLE && liveAvmImage.getDrawable() != null) {
-                    liveAvmImage.setDrawingCacheEnabled(true);
-                    Bitmap b = Bitmap.createBitmap(liveAvmImage.getDrawingCache());
-                    liveAvmImage.setDrawingCacheEnabled(false);
-                    if (b != null) saveBitmapSnapshot(b, "cam_avm_live");
+                if (liveAvmImage != null && liveAvmImage.getVisibility() == View.VISIBLE
+                        && liveAvmImage.getDrawable() instanceof android.graphics.drawable.BitmapDrawable) {
+                    Bitmap src = ((android.graphics.drawable.BitmapDrawable) liveAvmImage.getDrawable()).getBitmap();
+                    if (src != null && !src.isRecycled()) {
+                        Bitmap b = src.copy(Bitmap.Config.ARGB_8888, false);
+                        if (b != null) {
+                            saveBitmapSnapshot(b, "cam_avm_live");
+                            b.recycle();
+                        }
+                    }
                 } else if (liveTexture != null && liveTexture.isAvailable()) {
                     Bitmap b = liveTexture.getBitmap();
-                    if (b != null) saveBitmapSnapshot(b, "cam_live");
+                    if (b != null) {
+                        saveBitmapSnapshot(b, "cam_live");
+                        b.recycle();
+                    }
                 }
             }
         });
@@ -3988,6 +4004,44 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(dpVal);
         v.setLayoutParams(lp);
+    }
+
+    private static Bitmap decodeSampledFile(String path, int maxDim, boolean rgb565) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, o);
+            int sample = 1;
+            while (o.outWidth / sample > maxDim * 2 || o.outHeight / sample > maxDim * 2) sample *= 2;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = sample;
+            if (rgb565) o.inPreferredConfig = Bitmap.Config.RGB_565;
+            return BitmapFactory.decodeFile(path, o);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_MODERATE) {
+            if (activeTab != TAB_LIVE && lastLiveAvmBitmap != null && !lastLiveAvmBitmap.isRecycled()) {
+                if (liveAvmImage != null) liveAvmImage.setImageDrawable(null);
+                lastLiveAvmBitmap.recycle();
+                lastLiveAvmBitmap = null;
+            }
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (activeTab != TAB_LIVE && lastLiveAvmBitmap != null && !lastLiveAvmBitmap.isRecycled()) {
+            if (liveAvmImage != null) liveAvmImage.setImageDrawable(null);
+            lastLiveAvmBitmap.recycle();
+            lastLiveAvmBitmap = null;
+        }
     }
 
     private int dp(int val) { return Math.round(val * getResources().getDisplayMetrics().density); }
