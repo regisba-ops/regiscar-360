@@ -1489,34 +1489,218 @@ public class MainActivity extends Activity {
     }
 
     private void open360CarPickerDialog() {
-        final List<CarProfileSync.Car3DProfile> list = CarProfileSync.getAllBuiltInProfiles();
-        String[] labels = new String[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            CarProfileSync.Car3DProfile p = list.get(i);
-            labels[i] = p.name + "  [" + p.getBodyLabel() + "]";
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("Simular Modelo 3D da Garagem (" + list.size() + " modelos)")
-                .setItems(labels, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        activeCarProfile = list.get(which);
-                        CarProfileSync.saveActiveCarProfile(activeCarProfile);
-                        if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
-                        if (calibOverlayView != null) {
-                            calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
-                            calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
-                        }
-                        update360HudLabel();
-                        Toast.makeText(MainActivity.this, "Modelo atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
+        final List<CarProfileSync.Car3DProfile> allCars = CarProfileSync.getAllAvailableProfiles();
+        final int[] filterBody = new int[]{-1}; // -1=Todos, -2=Personalizados, 0..5=bodyType
+        final String[] searchText = new String[]{""};
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#0B1018"));
+        root.setPadding(dp(14), dp(12), dp(14), dp(10));
+
+        // Search bar
+        EditText etSearch = new EditText(this);
+        etSearch.setHint("Pesquisar carro na Garagem 360 (" + allCars.size() + " modelos)...");
+        etSearch.setHintTextColor(Color.parseColor("#7D8FA6"));
+        etSearch.setTextColor(Color.WHITE);
+        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        etSearch.setSingleLine(true);
+        etSearch.setPadding(dp(12), dp(8), dp(12), dp(8));
+        etSearch.setBackground(makeRounded(Color.parseColor("#131B27"), Color.parseColor("#25364C"), 10, 1));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        slp.bottomMargin = dp(8);
+        etSearch.setLayoutParams(slp);
+        root.addView(etSearch);
+
+        // Category filter pills
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        hsv.addView(filterRow);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        flp.bottomMargin = dp(8);
+        hsv.setLayoutParams(flp);
+        root.addView(hsv);
+
+        final TextView tvCount = new TextView(this);
+        tvCount.setTextColor(Color.parseColor("#8CA0B8"));
+        tvCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvCount.setPadding(dp(2), 0, 0, dp(6));
+        root.addView(tvCount);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)));
+        final LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(listBox);
+        root.addView(sv);
+
+        final int[] catValues = new int[]{
+                -1, CarProfileSync.BODY_HATCH, CarProfileSync.BODY_SUV, CarProfileSync.BODY_SUV_COUPE,
+                CarProfileSync.BODY_SEDAN, CarProfileSync.BODY_PICKUP, CarProfileSync.BODY_COUPE, -2
+        };
+        final String[] catLabels = new String[]{
+                "Todos", "Hatch", "SUV", "SUV Coupé", "Sedan", "Picape", "GT", "Personalizados"
+        };
+        final TextView[] catBtns = new TextView[catValues.length];
+
+        final Runnable[] renderListRef = new Runnable[1];
+        renderListRef[0] = new Runnable() {
+            @Override public void run() {
+                for (int i = 0; i < catBtns.length; i++) {
+                    if (catBtns[i] == null) continue;
+                    boolean sel = (catValues[i] == filterBody[0]);
+                    catBtns[i].setBackground(makeRounded(
+                            sel ? Color.parseColor("#113247") : Color.parseColor("#151E2B"),
+                            sel ? Color.parseColor("#00D4FF") : Color.parseColor("#243347"), 14, 1));
+                    catBtns[i].setTextColor(sel ? Color.parseColor("#00D4FF") : Color.parseColor("#9DB2CA"));
+                }
+                listBox.removeAllViews();
+                String q = searchText[0].toLowerCase(Locale.ROOT);
+                String activeId = activeCarProfile != null ? activeCarProfile.id : "";
+                int shown = 0;
+
+                for (final CarProfileSync.Car3DProfile p : allCars) {
+                    if (filterBody[0] == -2 && !p.isCustomGarage) continue;
+                    if (filterBody[0] >= 0 && p.bodyType != filterBody[0]) continue;
+                    if (!q.isEmpty()) {
+                        String hay = (p.name + " " + p.subtitle + " " + p.getBodyLabel()).toLowerCase(Locale.ROOT);
+                        if (!hay.contains(q)) continue;
                     }
-                })
-                .setNeutralButton("🎨 Trocar Cor do Carro", new DialogInterface.OnClickListener() {
+                    shown++;
+                    boolean isSel = p.id != null && p.id.equals(activeId);
+                    boolean isFitReal = p.id != null && p.id.toLowerCase(Locale.US).contains("honda_fit");
+
+                    LinearLayout row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(12), dp(9), dp(12), dp(9));
+                    row.setBackground(makeRounded(
+                            isSel ? Color.parseColor("#11293D") : Color.parseColor("#131B27"),
+                            isSel ? Color.parseColor("#00D4FF") : Color.parseColor("#223044"), 10, isSel ? 2 : 1));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.bottomMargin = dp(6);
+                    row.setLayoutParams(rlp);
+
+                    // Paint color swatch circle
+                    View swatch = new View(MainActivity.this);
+                    GradientDrawable sgd = new GradientDrawable();
+                    sgd.setShape(GradientDrawable.OVAL);
+                    sgd.setColor(p.paintColor);
+                    sgd.setStroke(dp(2), Color.parseColor("#94A3B8"));
+                    swatch.setBackground(sgd);
+                    LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                    swLp.rightMargin = dp(12);
+                    swatch.setLayoutParams(swLp);
+                    row.addView(swatch);
+
+                    LinearLayout info = new LinearLayout(MainActivity.this);
+                    info.setOrientation(LinearLayout.VERTICAL);
+                    info.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    TextView nm = new TextView(MainActivity.this);
+                    nm.setText(p.name + (isSel ? "  ✓" : ""));
+                    nm.setTextColor(isSel ? Color.parseColor("#00D4FF") : Color.WHITE);
+                    nm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                    nm.setTypeface(null, Typeface.BOLD);
+                    info.addView(nm);
+
+                    TextView sub = new TextView(MainActivity.this);
+                    sub.setText(p.getBodyLabel() + (TextUtils.isEmpty(p.subtitle) ? "" : (" • " + p.subtitle)));
+                    sub.setTextColor(Color.parseColor("#8CA0B8"));
+                    sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                    sub.setSingleLine(true);
+                    sub.setEllipsize(TextUtils.TruncateAt.END);
+                    info.addView(sub);
+                    row.addView(info);
+
+                    // Mode badge
+                    String badgeTxt = isFitReal ? "★ Realista + 3D" : (p.isCustomGarage ? "Garagem 3D" : "3D + Placa");
+                    int badgeColor = isFitReal ? Color.parseColor("#2EE59D") : Color.parseColor("#00D4FF");
+                    TextView bdg = new TextView(MainActivity.this);
+                    bdg.setText(badgeTxt);
+                    bdg.setTextColor(badgeColor);
+                    bdg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                    bdg.setTypeface(null, Typeface.BOLD);
+                    bdg.setPadding(dp(8), dp(4), dp(8), dp(4));
+                    bdg.setBackground(makeRounded(Color.parseColor("#0D1520"), badgeColor, 8, 1));
+                    row.addView(bdg);
+
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            activeCarProfile = p;
+                            CarProfileSync.saveActiveCarProfile(activeCarProfile);
+                            if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
+                            if (calibOverlayView != null) {
+                                calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+                                calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
+                            }
+                            update360HudLabel();
+                            Toast.makeText(MainActivity.this, "Modelo 360 atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                        }
+                    });
+                    listBox.addView(row);
+                }
+                tvCount.setText("Exibindo " + shown + " de " + allCars.size() + " modelos sincronizados com a Garagem (inclui carros personalizados)");
+                if (shown == 0) {
+                    TextView emp = new TextView(MainActivity.this);
+                    emp.setText("Nenhum modelo encontrado para esse filtro.");
+                    emp.setTextColor(Color.parseColor("#8CA0B8"));
+                    emp.setGravity(Gravity.CENTER);
+                    emp.setPadding(dp(12), dp(28), dp(12), dp(28));
+                    listBox.addView(emp);
+                }
+            }
+        };
+
+        for (int i = 0; i < catValues.length; i++) {
+            final int val = catValues[i];
+            TextView b = new TextView(this);
+            b.setText(catLabels[i]);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            b.setTypeface(null, Typeface.BOLD);
+            b.setGravity(Gravity.CENTER);
+            b.setPadding(dp(12), dp(5), dp(12), dp(5));
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            bp.rightMargin = dp(6);
+            b.setLayoutParams(bp);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    filterBody[0] = val;
+                    renderListRef[0].run();
+                }
+            });
+            catBtns[i] = b;
+            filterRow.addView(b);
+        }
+
+        etSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                searchText[0] = s == null ? "" : s.toString().trim();
+                renderListRef[0].run();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        renderListRef[0].run();
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("Garagem 360° (" + allCars.size() + " carros sincronizados)")
+                .setView(root)
+                .setNeutralButton("🎨 Trocar Cor (13 cores)", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         open360ColorPickerDialog();
                     }
                 })
                 .setNegativeButton("Fechar", null)
-                .show();
+                .create();
+        dlgRef[0] = dlg;
+        dlg.show();
     }
 
     private void open360ColorPickerDialog() {

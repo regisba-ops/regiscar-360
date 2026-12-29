@@ -1003,6 +1003,8 @@ public class Car3DGlView extends GLSurfaceView {
 
             if (bodyType == CarProfileSync.BODY_SUV) {
                 carLen = 3.88f; carW = 1.72f; rideH = 0.34f; bodyH = 0.58f; cabH = 0.58f; cabLen = 2.05f; cabZ = 0.28f; wheelR = 0.35f;
+            } else if (bodyType == CarProfileSync.BODY_SUV_COUPE) {
+                carLen = 3.94f; carW = 1.74f; rideH = 0.33f; bodyH = 0.56f; cabH = 0.50f; cabLen = 1.82f; cabZ = 0.16f; wheelR = 0.35f;
             } else if (bodyType == CarProfileSync.BODY_SEDAN) {
                 carLen = 4.02f; carW = 1.66f; rideH = 0.24f; bodyH = 0.48f; cabH = 0.49f; cabLen = 1.72f; cabZ = 0.05f; wheelR = 0.31f;
             } else if (bodyType == CarProfileSync.BODY_PICKUP) {
@@ -1079,12 +1081,18 @@ public class Car3DGlView extends GLSurfaceView {
             drawPart(roundedBody, 0f, bodyTopY + cabH + 0.002f, cabZ + 0.02f, carW * 0.50f, 0.025f, cabLen * 0.44f, 0f, 0f, 0f,
                     0.04f, 0.05f, 0.08f, bodyAlpha, 1.25f, false);
 
-            // SUV roof rails / Coupé rear spoiler
+            // SUV roof rails / SUV Coupé fastback spoiler / Coupé rear wing
             if (bodyType == CarProfileSync.BODY_SUV) {
                 drawPart(unitBox, -carW * 0.33f, bodyTopY + cabH + 0.03f, cabZ, 0.05f, 0.05f, cabLen * 0.62f, 0f, 0f, 0f,
                         0.72f, 0.76f, 0.80f, bodyAlpha, 0.9f, false);
                 drawPart(unitBox, carW * 0.33f, bodyTopY + cabH + 0.03f, cabZ, 0.05f, 0.05f, cabLen * 0.62f, 0f, 0f, 0f,
                         0.72f, 0.76f, 0.80f, bodyAlpha, 0.9f, false);
+            } else if (bodyType == CarProfileSync.BODY_SUV_COUPE) {
+                // Sleek sloped fastback rear hatch & integrated lip spoiler
+                drawPart(roundedBody, 0f, bodyTopY + 0.24f, cabZ + cabLen * 0.42f, carW * 0.82f, 0.14f, 0.78f, -24f, 0f, 0f,
+                        0.06f, 0.08f, 0.12f, bodyAlpha, 1.2f, false);
+                drawPart(unitBox, 0f, bodyTopY + 0.10f, halfL - 0.14f, carW * 0.86f, 0.04f, 0.16f, -6f, 0f, 0f,
+                        0.12f, 0.13f, 0.16f, bodyAlpha, 0.85f, false);
             } else if (bodyType == CarProfileSync.BODY_COUPE) {
                 drawPart(unitBox, 0f, bodyTopY + 0.16f, halfL - 0.18f, carW * 0.92f, 0.04f, 0.22f, -8f, 0f, 0f,
                         0.10f, 0.11f, 0.13f, bodyAlpha, 0.8f, false);
@@ -1162,16 +1170,11 @@ public class Car3DGlView extends GLSurfaceView {
                 drawPart(unitBox, (halfW + 0.12f), bodyTopY + 0.08f, cabZ - cabLen * 0.36f - 0.04f, 0.14f, 0.045f, 0.06f, 0f, -12f, 0f,
                         1.0f, 0.68f, 0.04f, 1f, 0f, true);
             }
-            // Connected LED center strip on modern SUVs & Coupés
-            if (bodyType == CarProfileSync.BODY_SUV || bodyType == CarProfileSync.BODY_COUPE) {
+            // Connected LED center strip on modern SUVs, SUV Coupés & Coupés
+            if (bodyType == CarProfileSync.BODY_SUV || bodyType == CarProfileSync.BODY_SUV_COUPE || bodyType == CarProfileSync.BODY_COUPE) {
                 drawPart(unitBox, 0f, bodyCenterY + 0.12f, rearZ + 0.008f, carW * 0.50f, 0.045f, 0.04f, 0f, 0f, 0f,
                         0.88f, 0.08f, 0.10f, 0.92f, 0f, true);
             }
-            // Rear license plate
-            drawPart(unitBox, 0f, rideH + 0.22f, rearZ + 0.02f, 0.44f, 0.13f, 0.02f, 0f, 0f, 0f,
-                    0.96f, 0.97f, 0.99f, bodyAlpha, 0.2f, true);
-            drawPart(unitBox, 0f, rideH + 0.27f, rearZ + 0.025f, 0.44f, 0.035f, 0.02f, 0f, 0f, 0f,
-                    0.02f, 0.22f, 0.66f, bodyAlpha, 0.2f, true);
         }
 
         private void drawArticulatedDoor(float hingeX, float y, float hingeZ, float len, float h, float rotYDeg, float alpha) {
