@@ -893,31 +893,18 @@ public class MainActivity extends Activity {
 
         root.addView(stage);
 
-        // OEM-Style Bottom Camera Angles & Controls Bar (scrollable in Vertical/Tesla!)
+        // DRIVE-SAFE 2.0 Bottom Camera Bar: 5 GIANT ergonomic buttons (68dp tall, 10dp dead-zone gaps)
+        // Replaces cramped 14-button strip so drivers never miss a tap while reversing or maneuvering!
         dock360Bar = new LinearLayout(this);
         dock360Bar.setOrientation(LinearLayout.HORIZONTAL);
         dock360Bar.setGravity(Gravity.CENTER_VERTICAL);
-        dock360Bar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        if (ScreenOrientationHelper.isPortrait(this)) {
-            HorizontalScrollView dockScroll = new HorizontalScrollView(this);
-            dockScroll.setHorizontalScrollBarEnabled(false);
-            dockScroll.setBackground(makeRounded(CARD, STROKE, 14, 1));
-            LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-            dkLp.topMargin = dp(8);
-            dockScroll.setLayoutParams(dkLp);
-            dock360Bar.setLayoutParams(new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            dockScroll.addView(dock360Bar);
-            root.addView(dockScroll);
-        } else {
-            dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
-            LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-            dkLp.topMargin = dp(8);
-            dock360Bar.setLayoutParams(dkLp);
-            root.addView(dock360Bar);
-        }
+        dock360Bar.setPadding(dp(8), dp(7), dp(8), dp(7));
+        dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
+        LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(68));
+        dkLp.topMargin = dp(8);
+        dock360Bar.setLayoutParams(dkLp);
+        root.addView(dock360Bar);
 
         contentFrame.addView(root);
         rebuild360BottomDock();
@@ -958,24 +945,23 @@ public class MainActivity extends Activity {
         if (dock360Bar == null) return;
         dock360Bar.removeAllViews();
 
+        // DRIVE-SAFE 2.0: Only 5 GIANT primary buttons (68dp height, 10dp dead-zone gaps)
+        // Front | Rear | Left | Right | ⚙ Opções 360 (opens 3x3 Giant Studio & Car Modal)
         final Object[][] angleBtns = new Object[][]{
                 {"⬆ Frente", Car3DGlView.VIEW_FRONT},
                 {"⬇ Trás", Car3DGlView.VIEW_REAR},
                 {"⬅ Esq.", Car3DGlView.VIEW_LEFT},
-                {"➡ Dir.", Car3DGlView.VIEW_RIGHT},
-                {"3D Frente", Car3DGlView.VIEW_3D_FRONT},
-                {"3D Trás", Car3DGlView.VIEW_3D_REAR},
-                {"Rodas", Car3DGlView.VIEW_DUAL_CURB},
-                {"Giro 360°", Car3DGlView.VIEW_ORBIT_AUTO}
+                {"➡ Dir.", Car3DGlView.VIEW_RIGHT}
         };
 
+        boolean isPort = ScreenOrientationHelper.isPortrait(this);
         for (int i = 0; i < angleBtns.length; i++) {
             final String label = (String) angleBtns[i][0];
             final int mode = (Integer) angleBtns[i][1];
             boolean sel = (active360ViewMode == mode);
             Button b = makeBtn(label, sel ? ACCENT : BTN, sel ? BG : TXT1);
-            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 5));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 14 : 16);
+            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 10));
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     active360ViewMode = mode;
@@ -987,90 +973,129 @@ public class MainActivity extends Activity {
             dock360Bar.addView(b);
         }
 
-        // Toggle Realistic Photo vs 3D Model (Honda Fit 2007 & Hyundai New Tucson 2018 photorealistic multi-angle sprites!)
-        boolean realOn = (stitchConfig != null && stitchConfig.useRealisticCar && hasRealisticPackForActiveCar());
-        Button bReal = makeBtn(realOn ? "★ Realista" : "◆ Modo 3D",
-                realOn ? ACCENT : BTN, realOn ? BG : ACCENT);
-        bReal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        bReal.setLayoutParams(lpWeight(1.05f, 5));
-        bReal.setOnClickListener(new View.OnClickListener() {
+        // 5th Giant Button: ⚙ Opções 360 (Studio 3D/Realista/Chassi/Portas/Alerta/Stitch/Carro)
+        Button bMore = makeBtn(calibDrawerOpen ? "⚙ Stitch ON" : "⚙ Opções",
+                calibDrawerOpen ? GREEN : Color.parseColor("#132A3E"),
+                calibDrawerOpen ? BG : ACCENT);
+        bMore.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 14 : 16);
+        bMore.setLayoutParams(lpWeight(1.1f, 10));
+        bMore.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (!hasRealisticPackForActiveCar()) {
-                    Toast.makeText(MainActivity.this,
-                            "Foto Realista ativa p/ SUVs, SUVs Coupé, Hatches e packs em /RegisCar/360_cars/. Sedans/Picapes usam 3D + Placa!",
-                            Toast.LENGTH_LONG).show();
-                    return;
+                if (calibDrawerOpen) {
+                    toggleCalibDrawer();
+                } else {
+                    open360DriveSafeOptionsModal();
                 }
-                stitchConfig.useRealisticCar = !stitchConfig.useRealisticCar;
-                stitchConfig.save(MainActivity.this);
-                if (car3dView != null) car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
-                rebuild360BottomDock();
-                update360HudLabel();
             }
         });
-        dock360Bar.addView(bReal);
+        dock360Bar.addView(bMore);
+    }
 
-        // Toggle Transparent Chassis
-        Button bChassi = makeBtn(transparentChassis360 ? "Chassi ON" : "Chassi",
-                transparentChassis360 ? GREEN : BTN, transparentChassis360 ? BG : GREEN);
-        bChassi.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bChassi.setLayoutParams(lpWeight(1f, 5));
-        bChassi.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                transparentChassis360 = !transparentChassis360;
-                if (car3dView != null) car3dView.setTransparentChassis(transparentChassis360);
-                rebuild360BottomDock();
+    /**
+     * DRIVE-SAFE 2.0: Giant 3x3 Options Modal for RegisCar 360 (82dp tall tiles, 12dp dead-zone gaps)
+     * Keeps all 14 studio, angle, realistic/3D, Stitch & car-picker tools 1 tap away without cluttering driving view!
+     */
+    private void open360DriveSafeOptionsModal() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(18), dp(14), dp(18), dp(16));
+
+        TextView ttl = new TextView(this);
+        ttl.setText("⚙ OPÇÕES 360° — MODO DIREÇÃO 2.0");
+        ttl.setTextColor(ACCENT);
+        ttl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        ttl.setTypeface(null, Typeface.BOLD);
+        ttl.setPadding(0, 0, 0, dp(12));
+        root.addView(ttl);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        boolean realOn = (stitchConfig != null && stitchConfig.useRealisticCar && hasRealisticPackForActiveCar());
+
+        final Object[][] gridOpts = new Object[][]{
+                {"3D Frente", active360ViewMode == Car3DGlView.VIEW_3D_FRONT ? ACCENT : TXT1, new Runnable() { @Override public void run() {
+                    active360ViewMode = Car3DGlView.VIEW_3D_FRONT; if (car3dView != null) car3dView.setViewMode(active360ViewMode); update360HudLabel();
+                } }},
+                {"3D Trás", active360ViewMode == Car3DGlView.VIEW_3D_REAR ? ACCENT : TXT1, new Runnable() { @Override public void run() {
+                    active360ViewMode = Car3DGlView.VIEW_3D_REAR; if (car3dView != null) car3dView.setViewMode(active360ViewMode); update360HudLabel();
+                } }},
+                {"Rodas / Meio-Fio", active360ViewMode == Car3DGlView.VIEW_DUAL_CURB ? ACCENT : TXT1, new Runnable() { @Override public void run() {
+                    active360ViewMode = Car3DGlView.VIEW_DUAL_CURB; if (car3dView != null) car3dView.setViewMode(active360ViewMode); update360HudLabel();
+                } }},
+                {"🔄 Giro 360°", active360ViewMode == Car3DGlView.VIEW_ORBIT_AUTO ? ACCENT : TXT1, new Runnable() { @Override public void run() {
+                    active360ViewMode = Car3DGlView.VIEW_ORBIT_AUTO; if (car3dView != null) car3dView.setViewMode(active360ViewMode); update360HudLabel();
+                } }},
+                {realOn ? "★ Realista: ON" : "◆ Modo 3D", realOn ? GREEN : ACCENT, new Runnable() { @Override public void run() {
+                    if (!hasRealisticPackForActiveCar()) {
+                        Toast.makeText(MainActivity.this, "Foto Realista ativa p/ SUVs, Hatches e packs /RegisCar/360_cars/.", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    stitchConfig.useRealisticCar = !stitchConfig.useRealisticCar;
+                    stitchConfig.save(MainActivity.this);
+                    if (car3dView != null) car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
+                    update360HudLabel();
+                } }},
+                {transparentChassis360 ? "Chassi Transp: ON" : "Chassi Transp.", transparentChassis360 ? GREEN : TXT1, new Runnable() { @Override public void run() {
+                    transparentChassis360 = !transparentChassis360;
+                    if (car3dView != null) car3dView.setTransparentChassis(transparentChassis360);
+                } }},
+                {doorsOpen360 ? "Portas: ABERTAS" : "Portas", doorsOpen360 ? AMBER : TXT1, new Runnable() { @Override public void run() {
+                    doorsOpen360 = !doorsOpen360;
+                    if (car3dView != null) car3dView.setDoorsOpen(doorsOpen360);
+                } }},
+                {hazardLights360 ? "⚠ Pisca-Alerta: ON" : "⚠ Pisca-Alerta", hazardLights360 ? RED : AMBER, new Runnable() { @Override public void run() {
+                    hazardLights360 = !hazardLights360;
+                    if (car3dView != null) car3dView.setHazardLights(hazardLights360);
+                } }},
+                {"⚙ Stitch & Câmeras", GREEN, new Runnable() { @Override public void run() { toggleCalibDrawer(); } }}
+        };
+
+        for (int r = 0; r < 3; r++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(80));
+            if (r > 0) rlp.topMargin = dp(10);
+            row.setLayoutParams(rlp);
+            for (int c = 0; c < 3; c++) {
+                int idx = r * 3 + c;
+                final String lbl = (String) gridOpts[idx][0];
+                final int fg = (Integer) gridOpts[idx][1];
+                final Runnable act = (Runnable) gridOpts[idx][2];
+                Button b = makeBtn(lbl, CARD, fg);
+                b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (c > 0) blp.leftMargin = dp(10);
+                b.setLayoutParams(blp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (dlgRef[0] != null) dlgRef[0].dismiss();
+                        act.run();
+                        rebuild360BottomDock();
+                    }
+                });
+                row.addView(b);
             }
-        });
-        dock360Bar.addView(bChassi);
+            root.addView(row);
+        }
 
-        // Toggle Open Doors Animation (just like OEM 360 reference!)
-        Button bDoors = makeBtn(doorsOpen360 ? "Portas ON" : "Portas",
-                doorsOpen360 ? AMBER : BTN, doorsOpen360 ? BG : AMBER);
-        bDoors.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bDoors.setLayoutParams(lpWeight(0.95f, 5));
-        bDoors.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                doorsOpen360 = !doorsOpen360;
-                if (car3dView != null) car3dView.setDoorsOpen(doorsOpen360);
-                rebuild360BottomDock();
-            }
-        });
-        dock360Bar.addView(bDoors);
-
-        // Toggle Hazard Blinkers (Pisca-Alerta)
-        Button bHaz = makeBtn(hazardLights360 ? "⚠ Alerta" : "Alerta",
-                hazardLights360 ? RED : BTN, hazardLights360 ? TXT1 : RED);
-        bHaz.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bHaz.setLayoutParams(lpWeight(0.95f, 5));
-        bHaz.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                hazardLights360 = !hazardLights360;
-                if (car3dView != null) car3dView.setHazardLights(hazardLights360);
-                rebuild360BottomDock();
-            }
-        });
-        dock360Bar.addView(bHaz);
-
-        // Open Image Stitching Calibration & Live Video Source Drawer
-        Button bStitch = makeBtn(calibDrawerOpen ? "Stitch ON" : "⚙ Stitch",
-                calibDrawerOpen ? GREEN : Color.parseColor("#0F2D24"),
-                calibDrawerOpen ? BG : GREEN);
-        bStitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bStitch.setLayoutParams(lpWeight(1.08f, 5));
-        bStitch.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { toggleCalibDrawer(); }
-        });
-        dock360Bar.addView(bStitch);
-
-        // Switch Garage Car Model right inside 360 view
-        Button bCar = makeBtn("Carro", Color.parseColor("#1D2E42"), ACCENT);
-        bCar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        bCar.setLayoutParams(lpWeight(0.95f, 5));
+        Button bCar = makeBtn("🚗 Trocar Carro da Garagem 360°", ACCENT, BG);
+        bCar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
+        clp.topMargin = dp(12);
+        bCar.setLayoutParams(clp);
         bCar.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { open360CarPickerDialog(); }
+            @Override public void onClick(View v) {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                open360CarPickerDialog();
+            }
         });
-        dock360Bar.addView(bCar);
+        root.addView(bCar);
+
+        dlgRef[0] = new AlertDialog.Builder(this)
+                .setView(root)
+                .setNegativeButton("Fechar", null)
+                .show();
     }
 
     private void update360FeedBadge(String txt, boolean live) {
