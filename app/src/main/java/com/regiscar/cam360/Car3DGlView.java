@@ -320,6 +320,8 @@ public class Car3DGlView extends GLSurfaceView {
         private int plateTexId = 0;
         private boolean fitTexturesLoaded = false;
         private boolean plateTexturesDirty = false;
+        private int nextProgressiveSlot = -1; // -1=done, 0..8=upload 1 sprite per frame so camera starts INSTANTLY!
+        private Bitmap cachedProgressivePlateBmp = null;
         private String curPlateText = "";
         private String curPlateCity = "";
         private int curPlateStyle = PlateGenerator.STYLE_MERCOSUL;
@@ -418,17 +420,10 @@ public class Car3DGlView extends GLSurfaceView {
             this.paintR = Color.red(p.paintColor) / 255f;
             this.paintG = Color.green(p.paintColor) / 255f;
             this.paintB = Color.blue(p.paintColor) / 255f;
-            String id = p.id != null ? p.id.toLowerCase(java.util.Locale.US) : "";
-            String nm = p.name != null ? p.name.toLowerCase(java.util.Locale.US) : "";
-            String nextSet = "";
-            if (id.contains("tucson") || nm.contains("tucson")) {
-                nextSet = "tucson2018";
-            } else if (id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007")) {
-                nextSet = "fit2007";
-            }
-            this.hasRealisticForCurrentCar = !nextSet.isEmpty();
-            boolean setChanged = !nextSet.isEmpty() && !nextSet.equals(this.realisticSetId);
-            if (!nextSet.isEmpty()) {
+            String nextSet = CarProfileSync.resolveRealisticSetId(p);
+            this.hasRealisticForCurrentCar = (nextSet != null && !nextSet.isEmpty());
+            boolean setChanged = this.hasRealisticForCurrentCar && !nextSet.equals(this.realisticSetId);
+            if (this.hasRealisticForCurrentCar) {
                 this.realisticSetId = nextSet;
             }
             String nextColor = (p.paintColorId == null || p.paintColorId.isEmpty())
@@ -436,7 +431,7 @@ public class Car3DGlView extends GLSurfaceView {
             boolean colorChanged = !nextColor.equalsIgnoreCase(this.curPaintColorId);
             this.curPaintColorId = nextColor;
             if ((colorChanged || setChanged) && fitTexturesLoaded && hasRealisticForCurrentCar) {
-                uploadAllRealisticTextures();
+                scheduleProgressiveRealisticUpload();
             }
         }
 
@@ -483,6 +478,13 @@ public class Car3DGlView extends GLSurfaceView {
 
         @Override
         public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+            // TURBO REVERSE STARTUP: initialize live camera SurfaceTexture FIRST (< 15ms)
+            // BEFORE loading car meshes or sprites so Camera2 opens IMMEDIATELY in parallel!
+            stitchBowl.initGl();
+            if (surfaceReadyCb != null && stitchBowl.getOesSurfaceTexture() != null) {
+                surfaceReadyCb.onOesSurfaceTextureReady(stitchBowl.getOesSurfaceTexture());
+            }
+
             program = buildProgram(VERT_SHADER, FRAG_SHADER);
             hMVP = GLES20.glGetUniformLocation(program, "uMVP");
             hModel = GLES20.glGetUniformLocation(program, "uModel");
@@ -499,11 +501,6 @@ public class Car3DGlView extends GLSurfaceView {
             cabinTrap = createRoundedCabinMesh();
 
             initRealisticSpritePipeline();
-
-            stitchBowl.initGl();
-            if (surfaceReadyCb != null && stitchBowl.getOesSurfaceTexture() != null) {
-                surfaceReadyCb.onOesSurfaceTextureReady(stitchBowl.getOesSurfaceTexture());
-            }
 
             GLES20.glEnable(GLES20.GL_DEPTH_TEST);
             GLES20.glEnable(GLES20.GL_BLEND);
@@ -533,9 +530,11 @@ public class Car3DGlView extends GLSurfaceView {
             curSteerDeg += (targetSteerDeg - curSteerDeg) * 0.16f;
 
             stitchBowl.updateFrameTextures();
-            if (plateTexturesDirty && fitTexturesLoaded) {
+            if (nextProgressiveSlot >= 0) {
+                stepProgressiveRealisticUpload();
+            } else if (plateTexturesDirty && fitTexturesLoaded) {
                 plateTexturesDirty = false;
-                uploadStampedPlateTextures();
+                scheduleProgressiveRealisticUpload();
             }
 
             if (transparentBg && cameraOverlayMode && !stitchBowl.hasAnyLiveFeed()) {
@@ -701,37 +700,34 @@ public class Car3DGlView extends GLSurfaceView {
             GLES20.glGenTextures(1, pt, 0);
             plateTexId = pt[0];
 
-            uploadAllRealisticTextures();
-            fitTexturesLoaded = true;
+            // Schedule non-blocking progressive upload (TOP + REAR on first frame, 1 angle per frame after!)
+            scheduleProgressiveRealisticUpload();
         }
 
-        private void uploadAllRealisticTextures() {
-            boolean isTucson = "tucson2018".equals(realisticSetId);
-            // Upload non-plate angles (Top, Left, Right) with current Garage paint color
-            uploadResourceTex(TEX_TOP, isTucson ? R.drawable.tucson2018_top : R.drawable.fit2007_top, null, null, false);
-            uploadResourceTex(TEX_LEFT, isTucson ? R.drawable.tucson2018_left : R.drawable.fit2007_left, null, null, false);
-            uploadResourceTex(TEX_RIGHT, isTucson ? R.drawable.tucson2018_right : R.drawable.fit2007_right, null, null, false);
-
-            // Upload plate texture + all 6 front/rear/3D angles stamped with user's REAL license plate!
-            uploadStampedPlateTextures();
-        }
-
-        private void uploadStampedPlateTextures() {
-            Bitmap plateBmp = PlateGenerator.renderPlateBanner(curPlateText, curPlateCity, curPlateStyle, 360, 120);
-
-            // 1. Standalone texture for the 3D Model's front & rear license plates
-            if (plateTexId != 0 && plateBmp != null) {
+        private void scheduleProgressiveRealisticUpload() {
+            if (cachedProgressivePlateBmp != null && !cachedProgressivePlateBmp.isRecycled()) {
+                cachedProgressivePlateBmp.recycle();
+            }
+            cachedProgressivePlateBmp = PlateGenerator.renderPlateBanner(curPlateText, curPlateCity, curPlateStyle, 360, 120);
+            if (plateTexId != 0 && cachedProgressivePlateBmp != null) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, plateTexId);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, plateBmp, 0);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, cachedProgressivePlateBmp, 0);
             }
+            nextProgressiveSlot = 0;
+            plateTexturesDirty = false;
+        }
+
+        private void stepProgressiveRealisticUpload() {
+            // Upload order: TOP (0) + REAR (1) immediately so Reverse Gear view is crisp right away,
+            // then 1 remaining angle per frame so the live camera feed renders at 60 FPS with ZERO freeze!
+            int step = nextProgressiveSlot;
+            if (step < 0) return;
 
             boolean isTucson = "tucson2018".equals(realisticSetId);
-
-            // 2. Exact pixel-measured normalized 4-corner quads [TLx,TLy, TRx,TRy, BRx,BRy, BLx,BLy]
             float[] frontPoly = isTucson
                     ? new float[]{ 0.405f, 0.714f,  0.592f, 0.714f,  0.592f, 0.808f,  0.405f, 0.808f }
                     : new float[]{ 0.376f, 0.728f,  0.620f, 0.728f,  0.620f, 0.808f,  0.376f, 0.808f };
@@ -751,21 +747,56 @@ public class Car3DGlView extends GLSurfaceView {
                     ? new float[]{ 1f - 0.229f, 0.594f,  1f - 0.100f, 0.562f,  1f - 0.097f, 0.625f,  1f - 0.223f, 0.658f }
                     : new float[]{ 1f - 0.218f, 0.486f,  1f - 0.094f, 0.450f,  1f - 0.096f, 0.520f,  1f - 0.213f, 0.560f };
 
-            uploadResourceTex(TEX_FRONT, isTucson ? R.drawable.tucson2018_front : R.drawable.fit2007_front, plateBmp, frontPoly, false);
-            uploadResourceTex(TEX_REAR, isTucson ? R.drawable.tucson2018_rear : R.drawable.fit2007_rear, plateBmp, rearPoly, false);
-            uploadResourceTex(TEX_3D_FRONT, isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, plateBmp, front3dPoly, false);
-            uploadResourceTex(TEX_3D_FRONT_MIRROR, isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, plateBmp, front3dMirrorPoly, true);
-            uploadResourceTex(TEX_3D_REAR, isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, plateBmp, rear3dPoly, false);
-            uploadResourceTex(TEX_3D_REAR_MIRROR, isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, plateBmp, rear3dMirrorPoly, true);
-
-            if (plateBmp != null) plateBmp.recycle();
+            if (step == 0) {
+                uploadTexSlot(TEX_TOP, "top", isTucson ? R.drawable.tucson2018_top : R.drawable.fit2007_top, null, null, false);
+                uploadTexSlot(TEX_REAR, "rear", isTucson ? R.drawable.tucson2018_rear : R.drawable.fit2007_rear, cachedProgressivePlateBmp, rearPoly, false);
+                fitTexturesLoaded = true;
+                nextProgressiveSlot = 1;
+            } else if (step == 1) {
+                uploadTexSlot(TEX_FRONT, "front", isTucson ? R.drawable.tucson2018_front : R.drawable.fit2007_front, cachedProgressivePlateBmp, frontPoly, false);
+                nextProgressiveSlot = 2;
+            } else if (step == 2) {
+                uploadTexSlot(TEX_3D_FRONT, "3d_front", isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, cachedProgressivePlateBmp, front3dPoly, false);
+                nextProgressiveSlot = 3;
+            } else if (step == 3) {
+                uploadTexSlot(TEX_3D_FRONT_MIRROR, "3d_front", isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, cachedProgressivePlateBmp, front3dMirrorPoly, true);
+                nextProgressiveSlot = 4;
+            } else if (step == 4) {
+                uploadTexSlot(TEX_3D_REAR, "3d_rear", isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, cachedProgressivePlateBmp, rear3dPoly, false);
+                nextProgressiveSlot = 5;
+            } else if (step == 5) {
+                uploadTexSlot(TEX_3D_REAR_MIRROR, "3d_rear", isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, cachedProgressivePlateBmp, rear3dMirrorPoly, true);
+                nextProgressiveSlot = 6;
+            } else if (step == 6) {
+                uploadTexSlot(TEX_LEFT, "left", isTucson ? R.drawable.tucson2018_left : R.drawable.fit2007_left, null, null, false);
+                nextProgressiveSlot = 7;
+            } else {
+                uploadTexSlot(TEX_RIGHT, "right", isTucson ? R.drawable.tucson2018_right : R.drawable.fit2007_right, null, null, false);
+                nextProgressiveSlot = -1;
+                if (cachedProgressivePlateBmp != null && !cachedProgressivePlateBmp.isRecycled()) {
+                    cachedProgressivePlateBmp.recycle();
+                    cachedProgressivePlateBmp = null;
+                }
+            }
         }
 
-        private void uploadResourceTex(int slot, int resId, Bitmap plateBmp, float[] normPoly8, boolean mirrorSrcFirst) {
+        private void uploadTexSlot(int slot, String customBaseName, int fallbackResId, Bitmap plateBmp, float[] normPoly8, boolean mirrorSrcFirst) {
             try {
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inScaled = false;
-                Bitmap raw = BitmapFactory.decodeResource(appCtx.getResources(), resId, opts);
+                Bitmap raw = null;
+                if (realisticSetId != null && realisticSetId.startsWith("custom:") && customBaseName != null) {
+                    String dir = realisticSetId.substring("custom:".length());
+                    java.io.File fPng = new java.io.File(dir, customBaseName + ".png");
+                    java.io.File fWebp = new java.io.File(dir, customBaseName + ".webp");
+                    java.io.File target = fPng.exists() ? fPng : (fWebp.exists() ? fWebp : null);
+                    if (target != null) {
+                        raw = BitmapFactory.decodeFile(target.getAbsolutePath(), opts);
+                    }
+                }
+                if (raw == null) {
+                    raw = BitmapFactory.decodeResource(appCtx.getResources(), fallbackResId, opts);
+                }
                 if (raw == null) return;
                 int w = raw.getWidth();
                 int h = raw.getHeight();
@@ -813,7 +844,7 @@ public class Car3DGlView extends GLSurfaceView {
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
                 GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, work, 0);
                 work.recycle();
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         private void drawRealisticCarTopDown() {

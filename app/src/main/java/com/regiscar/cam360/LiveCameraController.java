@@ -55,11 +55,15 @@ public class LiveCameraController {
         void onCameraStatus(String status, boolean active, boolean inUseError);
     }
 
+    private static volatile List<CameraInfo> cachedCameras = null;
+
     private final Context ctx;
     private final CameraManager manager;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private Surface activeSurface;
+    private SurfaceTexture activeSurfaceTexture;
+    private volatile boolean isOpening = false;
     private HandlerThread bgThread;
     private Handler bgHandler;
     private StatusListener listener;
@@ -68,6 +72,30 @@ public class LiveCameraController {
         this.ctx = ctx;
         this.listener = listener;
         this.manager = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+    }
+
+    public static void prewarmCameraCache(Context ctx) {
+        if (cachedCameras != null && !cachedCameras.isEmpty()) return;
+        try {
+            LiveCameraController probe = new LiveCameraController(ctx.getApplicationContext(), null);
+            probe.enumerateCamerasCached(true);
+        } catch (Throwable ignored) {}
+    }
+
+    public boolean isOpenOrOpeningFor(SurfaceTexture st) {
+        return st != null && st == activeSurfaceTexture && (isOpening || cameraDevice != null);
+    }
+
+    public List<CameraInfo> enumerateCamerasCached(boolean forceRefresh) {
+        List<CameraInfo> snap = cachedCameras;
+        if (!forceRefresh && snap != null && !snap.isEmpty()) {
+            return snap;
+        }
+        List<CameraInfo> fresh = enumerateCameras();
+        if (!fresh.isEmpty()) {
+            cachedCameras = fresh;
+        }
+        return fresh;
     }
 
     public List<CameraInfo> enumerateCameras() {
@@ -180,32 +208,42 @@ public class LiveCameraController {
 
     @SuppressLint("MissingPermission")
     public void openCameraToSurfaceTexture(final CameraInfo info, final SurfaceTexture surfaceTexture) {
+        if (isOpenOrOpeningFor(surfaceTexture)) {
+            return;
+        }
         closeCamera();
         if (manager == null || info == null || surfaceTexture == null) {
             notifyStatus("Superfície de vídeo indisponível.", false, false);
             return;
         }
         startBgThread();
+        isOpening = true;
+        activeSurfaceTexture = surfaceTexture;
         notifyStatus("Abrindo " + info.label + " (" + info.bestSize.getWidth() + "x" + info.bestSize.getHeight() + ")...", false, false);
         try {
             manager.openCamera(info.id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    isOpening = false;
                     cameraDevice = camera;
                     startPreviewSession(info, surfaceTexture, info.bestSize, true);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
+                    isOpening = false;
                     camera.close();
                     cameraDevice = null;
+                    activeSurfaceTexture = null;
                     notifyStatus("Câm #" + info.id + " desconectada pelo sistema.", false, true);
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
+                    isOpening = false;
                     camera.close();
                     cameraDevice = null;
+                    activeSurfaceTexture = null;
                     boolean inUse = (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE);
                     String reason = inUse
                             ? "Em uso exclusivo pelo serviço 360 Panoramic (com.ivicar.avm)"
@@ -214,12 +252,18 @@ public class LiveCameraController {
                 }
             }, bgHandler);
         } catch (SecurityException se) {
+            isOpening = false;
+            activeSurfaceTexture = null;
             notifyStatus("Permissão de câmera não concedida.", false, false);
         } catch (CameraAccessException cae) {
+            isOpening = false;
+            activeSurfaceTexture = null;
             boolean inUse = (cae.getReason() == CameraAccessException.CAMERA_IN_USE
                     || cae.getReason() == CameraAccessException.MAX_CAMERAS_IN_USE);
             notifyStatus("Hardware de câmera indisponível (" + cae.getReason() + ").", false, inUse);
         } catch (Exception e) {
+            isOpening = false;
+            activeSurfaceTexture = null;
             notifyStatus("Falha ao abrir câmera: " + e.getMessage(), false, false);
         }
     }
@@ -264,12 +308,18 @@ public class LiveCameraController {
     }
 
     public void closeCamera() {
+        isOpening = false;
+        activeSurfaceTexture = null;
         try { if (captureSession != null) captureSession.close(); } catch (Exception ignored) {}
         captureSession = null;
         try { if (cameraDevice != null) cameraDevice.close(); } catch (Exception ignored) {}
         cameraDevice = null;
         try { if (activeSurface != null) activeSurface.release(); } catch (Exception ignored) {}
         activeSurface = null;
+    }
+
+    public void release() {
+        closeCamera();
         stopBgThread();
     }
 

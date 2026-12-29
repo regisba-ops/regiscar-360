@@ -22,6 +22,7 @@ public class ReverseGearReceiver extends BroadcastReceiver {
     public static final String ACTION_CAN_360 = "com.percherry.roundadas.LOOK_AROUND_360_CAN";
     public static final String ACTION_TEST_REVERSE = "com.regiscar.cam360.TEST_REVERSE";
     public static final String ACTION_REVERSE_EXIT = "com.regiscar.cam360.ACTION_REVERSE_EXIT";
+    public static final String ACTION_WARMUP = "com.regiscar.cam360.ACTION_WARMUP";
 
     public static final String EXTRA_REVERSE_TRIGGER = "extra_reverse_trigger";
     public static final String EXTRA_REVERSE_EXIT = "extra_reverse_exit";
@@ -45,6 +46,16 @@ public class ReverseGearReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) return;
         String act = intent.getAction();
+
+        if (ACTION_WARMUP.equals(act)) {
+            final Context appCtx = context.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    LiveCameraController.prewarmCameraCache(appCtx);
+                }
+            }, "RegisCar360-Warmup").start();
+            return;
+        }
 
         if (ACTION_NWD_BACKCAR.equals(act) || ACTION_TEST_REVERSE.equals(act)) {
             boolean engaged = parseBackcarEngaged(intent);
@@ -91,7 +102,8 @@ public class ReverseGearReceiver extends BroadcastReceiver {
                 Intent launch = new Intent(context, MainActivity.class);
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | Intent.FLAG_ACTIVITY_NO_ANIMATION);
                 launch.putExtra(EXTRA_REVERSE_TRIGGER, true);
                 context.startActivity(launch);
             } catch (Exception ignored) {}

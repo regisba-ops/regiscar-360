@@ -100,7 +100,9 @@ public class CarProfileSync {
     public static boolean hasCustom360Pack(String carId) {
         File dir = getCustom360DirForCar(carId);
         if (dir == null) return false;
-        return new File(dir, "top.png").exists() && new File(dir, "rear.png").exists();
+        boolean hasTop = new File(dir, "top.png").exists() || new File(dir, "top.webp").exists();
+        boolean hasRear = new File(dir, "rear.png").exists() || new File(dir, "rear.webp").exists();
+        return hasTop && hasRear;
     }
 
     public static Car3DProfile loadActiveCarProfile() {
@@ -163,8 +165,46 @@ public class CarProfileSync {
     }
 
     private static String inferPaintColorId(String s) {
-        if (s.contains("grafite")) return "grafite";
+        if (s == null) return RealisticCarRecolorer.COLOR_ORIGINAL;
+        if (s.contains("grafite") || s.contains("cinza") || s.contains("grey") || s.contains("gray") || s.contains("steel")) return "grafite";
+        if (s.contains("vermelho") || s.contains("red")) return "vermelho";
+        if (s.contains("vinho") || s.contains("bordo") || s.contains("bordô")) return "vinho";
+        if (s.contains("azul marinho") || s.contains("marinho")) return "azul_marinho";
+        if (s.contains("azul") || s.contains("blue")) return "azul";
+        if (s.contains("branco") || s.contains("white")) return "branco";
+        if (s.contains("preto") || s.contains("black") || s.contains("carbon") || s.contains("cosmos")) return "preto";
+        if (s.contains("verde") || s.contains("green")) return "verde";
+        if (s.contains("laranja") || s.contains("orange")) return "laranja";
+        if (s.contains("amarelo") || s.contains("yellow")) return "amarelo";
+        if (s.contains("dourado") || s.contains("champagne") || s.contains("bege")) return "bege";
         return RealisticCarRecolorer.COLOR_ORIGINAL;
+    }
+
+    /**
+     * Resolves the realistic 7-angle studio sprite set for ANY Garage car:
+     * 1) Custom per-car drop-in pack at /sdcard/RegisCar/360_cars/<safeId>/ (returns "custom:<path>")
+     * 2) Exact model packs (fit2007, tucson2018)
+     * 3) Photorealistic SUV/Hatch body packs automatically recolored to the car's exact factory paint + real plate!
+     * Returns "" for Sedan/Pickup/GT when no custom pack is installed (uses crisp 3D + real plate).
+     */
+    public static String resolveRealisticSetId(Car3DProfile p) {
+        if (p == null) return "fit2007";
+        if (hasCustom360Pack(p.id)) {
+            File dir = getCustom360DirForCar(p.id);
+            if (dir != null) return "custom:" + dir.getAbsolutePath();
+        }
+        String id = p.id != null ? p.id.toLowerCase(Locale.US) : "";
+        String nm = p.name != null ? p.name.toLowerCase(Locale.US) : "";
+        if (id.contains("tucson") || nm.contains("tucson")) return "tucson2018";
+        if (id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007")) return "fit2007";
+        if (p.bodyType == BODY_SUV || p.bodyType == BODY_SUV_COUPE) return "tucson2018";
+        if (p.bodyType == BODY_HATCH) return "fit2007";
+        return "";
+    }
+
+    public static boolean hasRealisticPack(Car3DProfile p) {
+        String s = resolveRealisticSetId(p);
+        return s != null && !s.isEmpty();
     }
 
     private static int inferBodyType(String s) {

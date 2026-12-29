@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.regiscar.cam360"
-    android:versionCode="17"
-    android:versionName="1.12.0">
+    android:versionCode="18"
+    android:versionName="1.13.0">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="29" />
 
@@ -46,6 +46,7 @@
                 <action android:name="com.android.action.ACTION_BACKCAR_STATE_CHANGE" />
                 <action android:name="com.percherry.roundadas.LOOK_AROUND_360_CAN" />
                 <action android:name="com.regiscar.cam360.TEST_REVERSE" />
+                <action android:name="com.regiscar.cam360.ACTION_WARMUP" />
             </intent-filter>
         </receiver>
 

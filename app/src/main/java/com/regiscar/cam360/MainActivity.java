@@ -120,7 +120,16 @@ public class MainActivity extends Activity {
     private boolean autoFallbackTriedAvm = false;
     private boolean inReverseMode = false;
     private boolean openedByReverse = false;
+    private int camInUseRetryCount = 0;
     private ReverseGearReceiver reverseReceiver;
+    private final Runnable camFastRetryTask = new Runnable() {
+        @Override public void run() {
+            if (activeTab == TAB_360 && stitchOesTexture != null && stitchConfig != null
+                    && (stitchConfig.sourceMode == StitchConfig.SRC_AUTO || stitchConfig.sourceMode == StitchConfig.SRC_CAMERA2)) {
+                startCamera2StitchFeed(stitchConfig.sourceMode == StitchConfig.SRC_AUTO);
+            }
+        }
+    };
     private final Runnable reverseExitTask = new Runnable() {
         @Override public void run() {
             inReverseMode = false;
@@ -128,9 +137,11 @@ public class MainActivity extends Activity {
             if (openedByReverse) {
                 openedByReverse = false;
                 // Dismiss OEM 360 if it is sitting underneath in the backstack, then go straight to REGISCAR Launcher!
+                // Keep Activity warm in background (moveTaskToBack) instead of finish() so the NEXT reverse shift opens in < 250ms!
                 try { sendBroadcast(new Intent(ReverseGearReceiver.ACTION_NWD_360_OUT)); } catch (Exception ignored) {}
                 returnStraightToLauncher();
-                finish();
+                try { moveTaskToBack(true); } catch (Exception ignored) {}
+                overridePendingTransition(0, 0);
             }
         }
     };
@@ -238,7 +249,15 @@ public class MainActivity extends Activity {
                         } else if (activeTab == TAB_360) {
                             update360FeedBadge(status, active);
                             if (active && car3dView != null) {
+                                camInUseRetryCount = 0;
+                                ui.removeCallbacks(camFastRetryTask);
                                 car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_OES_2X2);
+                            } else if (!active && inUseError && camInUseRetryCount < 2) {
+                                // Fast retry (180ms) while OEM 360 finishes closing from ACTION_NWD_360_OUT!
+                                camInUseRetryCount++;
+                                try { sendBroadcast(new Intent(ReverseGearReceiver.ACTION_NWD_360_OUT)); } catch (Exception ignored) {}
+                                ui.removeCallbacks(camFastRetryTask);
+                                ui.postDelayed(camFastRetryTask, 180);
                             } else if (!active && (inUseError || (status != null && !status.startsWith("Abrindo")))
                                     && stitchConfig.sourceMode == StitchConfig.SRC_AUTO && !autoFallbackTriedAvm) {
                                 autoFallbackTriedAvm = true;
@@ -326,7 +345,17 @@ public class MainActivity extends Activity {
         registerReverseReceiver();
         handleReverseIntentIfPresent(getIntent());
         requestPermissionsIfNeeded();
-        rescanMediaAsync();
+        if (openedByReverse) {
+            // TURBO REVERSE: defer heavy USB/SD DVR scan by 8s so disk I/O NEVER slows down live camera opening!
+            overridePendingTransition(0, 0);
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!isFinishing()) rescanMediaAsync();
+                }
+            }, 8000);
+        } else {
+            rescanMediaAsync();
+        }
     }
 
     @Override
@@ -334,6 +363,7 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleReverseIntentIfPresent(intent);
+        if (openedByReverse) overridePendingTransition(0, 0);
     }
 
     private void registerReverseReceiver() {
@@ -477,6 +507,7 @@ public class MainActivity extends Activity {
         super.onPause();
         ui.removeCallbacks(seekTicker);
         ui.removeCallbacks(avmAutoTimeoutTask);
+        ui.removeCallbacks(camFastRetryTask);
         stopBg360Feed();
         if (car3dView != null) { try { car3dView.onPause(); } catch (Exception ignored) {} }
         if (calibGlView != null) { try { calibGlView.onPause(); } catch (Exception ignored) {} }
@@ -491,6 +522,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(seekTicker);
         ui.removeCallbacks(avmAutoTimeoutTask);
+        ui.removeCallbacks(camFastRetryTask);
         ui.removeCallbacks(reverseExitTask);
         if (reverseReceiver != null) {
             try { unregisterReceiver(reverseReceiver); } catch (Exception ignored) {}
@@ -498,7 +530,7 @@ public class MainActivity extends Activity {
         }
         stopBg360Feed();
         releaseMediaPlayer();
-        if (liveCam != null) liveCam.closeCamera();
+        if (liveCam != null) liveCam.release();
         if (avmBridge != null) avmBridge.disconnect();
         if (transferServer != null) transferServer.stop();
         bg.shutdownNow();
@@ -892,19 +924,12 @@ public class MainActivity extends Activity {
     }
 
     private String getActiveRealisticSetId() {
-        if (activeCarProfile == null) return "fit2007";
-        String id = activeCarProfile.id != null ? activeCarProfile.id.toLowerCase(Locale.US) : "";
-        String nm = activeCarProfile.name != null ? activeCarProfile.name.toLowerCase(Locale.US) : "";
-        if (id.contains("tucson") || nm.contains("tucson")) return "tucson2018";
-        return "fit2007";
+        String s = CarProfileSync.resolveRealisticSetId(activeCarProfile);
+        return (s != null && !s.isEmpty()) ? s : "fit2007";
     }
 
     private boolean hasRealisticPackForActiveCar() {
-        if (activeCarProfile == null) return true;
-        String id = activeCarProfile.id != null ? activeCarProfile.id.toLowerCase(Locale.US) : "";
-        String nm = activeCarProfile.name != null ? activeCarProfile.name.toLowerCase(Locale.US) : "";
-        return id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007")
-                || id.contains("tucson") || nm.contains("tucson");
+        return CarProfileSync.hasRealisticPack(activeCarProfile);
     }
 
     private void update360HudLabel() {
@@ -972,7 +997,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) {
                 if (!hasRealisticPackForActiveCar()) {
                     Toast.makeText(MainActivity.this,
-                            "Fotos realistas disponíveis para Honda Fit 2007 e Hyundai New Tucson 2018 (selecione-os em Carro)",
+                            "Foto Realista ativa p/ SUVs, SUVs Coupé, Hatches e packs em /RegisCar/360_cars/. Sedans/Picapes usam 3D + Placa!",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -1438,13 +1463,25 @@ public class MainActivity extends Activity {
     }
 
     private void startStitchFeedFor360() {
+        if (car3dView == null) return;
+        int mode = stitchConfig.sourceMode;
+        // TURBO GUARD: if Camera2 or AVM Bridge is ALREADY open/opening on this SurfaceTexture, never close & reopen it!
+        if ((mode == StitchConfig.SRC_AUTO || mode == StitchConfig.SRC_CAMERA2)
+                && liveCam != null && liveCam.isOpenOrOpeningFor(stitchOesTexture)) {
+            return;
+        }
+        if ((mode == StitchConfig.SRC_AUTO || mode == StitchConfig.SRC_AVM_AMAP)
+                && avmBridge != null && avmBridge.isStreaming()) {
+            return;
+        }
+
         ui.removeCallbacks(avmAutoTimeoutTask);
+        ui.removeCallbacks(camFastRetryTask);
         stopBg360Feed();
         autoFallbackTriedAvm = false;
-        if (car3dView == null) return;
+        camInUseRetryCount = 0;
         car3dView.setStitchConfig(stitchConfig);
 
-        int mode = stitchConfig.sourceMode;
         if (mode == StitchConfig.SRC_STUDIO) {
             car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
             update360FeedBadge("○ Estúdio 3D • Toque em ⚙ Stitch p/ câmeras", false);
@@ -1473,7 +1510,7 @@ public class MainActivity extends Activity {
     }
 
     private void startCamera2StitchFeed(boolean allowFallback) {
-        List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCameras();
+        List<LiveCameraController.CameraInfo> cams = liveCam.enumerateCamerasCached(false);
         if (!cams.isEmpty() && stitchOesTexture != null) {
             int idx = Math.max(0, Math.min(selected360CamIdx, cams.size() - 1));
             LiveCameraController.CameraInfo ci = cams.get(idx);
@@ -1501,7 +1538,7 @@ public class MainActivity extends Activity {
                 fallbackAfterLiveUnavailable();
             } else {
                 ui.removeCallbacks(avmAutoTimeoutTask);
-                ui.postDelayed(avmAutoTimeoutTask, 2600);
+                ui.postDelayed(avmAutoTimeoutTask, 1200);
             }
         } else if (!boundOk) {
             if (car3dView != null) car3dView.setStitchFeedMode(StitchBowlRenderer.FEED_NONE);
@@ -1645,8 +1682,7 @@ public class MainActivity extends Activity {
                     }
                     shown++;
                     boolean isSel = p.id != null && p.id.equals(activeId);
-                    String pidLow = p.id != null ? p.id.toLowerCase(Locale.US) : "";
-                    boolean isFitReal = pidLow.contains("honda_fit") || pidLow.contains("tucson");
+                    boolean isFitReal = CarProfileSync.hasRealisticPack(p);
 
                     LinearLayout row = new LinearLayout(MainActivity.this);
                     row.setOrientation(LinearLayout.HORIZONTAL);

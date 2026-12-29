@@ -118,8 +118,20 @@ public class StitchHandlesOverlayView extends View {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inMutable = true;
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            int resId = "tucson2018".equals(currentRealisticSetId) ? R.drawable.tucson2018_top : R.drawable.fit2007_top;
-            Bitmap bmp = BitmapFactory.decodeResource(getResources(), resId, opts);
+            Bitmap bmp = null;
+            if (currentRealisticSetId != null && currentRealisticSetId.startsWith("custom:")) {
+                String dir = currentRealisticSetId.substring("custom:".length());
+                java.io.File fPng = new java.io.File(dir, "top.png");
+                java.io.File fWebp = new java.io.File(dir, "top.webp");
+                java.io.File target = fPng.exists() ? fPng : (fWebp.exists() ? fWebp : null);
+                if (target != null) {
+                    bmp = BitmapFactory.decodeFile(target.getAbsolutePath(), opts);
+                }
+            }
+            if (bmp == null) {
+                int resId = "tucson2018".equals(currentRealisticSetId) ? R.drawable.tucson2018_top : R.drawable.fit2007_top;
+                bmp = BitmapFactory.decodeResource(getResources(), resId, opts);
+            }
             if (bmp != null) {
                 if (!bmp.isMutable()) {
                     Bitmap mut = bmp.copy(Bitmap.Config.ARGB_8888, true);
