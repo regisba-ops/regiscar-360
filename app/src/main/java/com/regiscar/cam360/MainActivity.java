@@ -519,19 +519,27 @@ public class MainActivity extends Activity {
         else if (activeTab == TAB_CALIB && calibOesTexture != null) startStitchFeedForCalib();
     }
 
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        buildRootUi();
+    }
+
     // ---- ROOT UI ----
     private void buildRootUi() {
+        ScreenOrientationHelper.applyToActivity(this);
+        boolean isPort = ScreenOrientationHelper.isPortrait(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
-        root.setPadding(dp(16), dp(10), dp(16), dp(10));
+        root.setPadding(dp(isPort ? 10 : 16), dp(10), dp(isPort ? 10 : 16), dp(10));
 
-        // Top Bar
+        // Top Bar (1 row in Landscape; 2 clean rows with scrollable tabs in Vertical Tesla!)
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
 
         TextView brand = new TextView(this);
         brand.setText("REGISCAR 360");
@@ -542,40 +550,62 @@ public class MainActivity extends Activity {
 
         tabsBar = new LinearLayout(this);
         tabsBar.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        tbLp.leftMargin = dp(14);
-        tbLp.rightMargin = dp(10);
-        tabsBar.setLayoutParams(tbLp);
-        top.addView(tabsBar);
 
         tvQrPill = makePill("QR Celular", CARD, ACCENT);
         tvQrPill.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openQrTransferDialog(); }
         });
-        top.addView(tvQrPill);
 
         TextView btnOpen360 = makePill("360° Ao Vivo", ACCENT, BG);
         addMarginStart(btnOpen360, 6);
         btnOpen360.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { launchNative360App(); }
         });
-        top.addView(btnOpen360);
 
         TextView btnUpdate = makePill("Atualizar", CARD, TXT1);
         addMarginStart(btnUpdate, 6);
         btnUpdate.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openOtaDialog(); }
         });
-        top.addView(btnUpdate);
 
         TextView btnHome = makePill("Home", CARD, TXT2);
         addMarginStart(btnHome, 6);
         btnHome.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { finish(); }
         });
-        top.addView(btnHome);
 
-        root.addView(top);
+        if (!isPort) {
+            LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            tbLp.leftMargin = dp(14);
+            tbLp.rightMargin = dp(10);
+            tabsBar.setLayoutParams(tbLp);
+            top.addView(tabsBar);
+            top.addView(tvQrPill);
+            top.addView(btnOpen360);
+            top.addView(btnUpdate);
+            top.addView(btnHome);
+            root.addView(top);
+        } else {
+            View spTop = new View(this);
+            spTop.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+            top.addView(spTop);
+            top.addView(tvQrPill);
+            top.addView(btnOpen360);
+            top.addView(btnUpdate);
+            top.addView(btnHome);
+            root.addView(top);
+
+            HorizontalScrollView tabsScroll = new HorizontalScrollView(this);
+            tabsScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+            tsLp.topMargin = dp(6);
+            tabsScroll.setLayoutParams(tsLp);
+            tabsBar.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            tabsScroll.addView(tabsBar);
+            root.addView(tabsScroll);
+        }
 
         contentFrame = new FrameLayout(this);
         LinearLayout.LayoutParams cfLp = new LinearLayout.LayoutParams(
@@ -591,6 +621,7 @@ public class MainActivity extends Activity {
 
     private void rebuildTabsBar() {
         tabsBar.removeAllViews();
+        boolean isPort = ScreenOrientationHelper.isPortrait(this);
         String[] labels = new String[]{"Visão 360° 3D", "Calibrar Stitch", "DVR Vídeos", "Fotos", "Placa 3D", "Câmera Ao Vivo"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
@@ -602,7 +633,10 @@ public class MainActivity extends Activity {
             tv.setTypeface(null, Typeface.BOLD);
             tv.setTextColor(sel ? BG : TXT1);
             tv.setBackground(makeRounded(sel ? ACCENT : CARD, sel ? ACCENT : STROKE, 12, 1));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+            if (isPort) tv.setPadding(dp(14), 0, dp(14), 0);
+            LinearLayout.LayoutParams lp = isPort
+                    ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36))
+                    : new LinearLayout.LayoutParams(0, dp(38), 1f);
             lp.gravity = Gravity.CENTER_VERTICAL;
             if (i > 0) lp.leftMargin = dp(5);
             tv.setLayoutParams(lp);
@@ -689,12 +723,18 @@ public class MainActivity extends Activity {
         });
         stage.addView(car3dView);
 
-        // Subtle crisp divider line between Left 34% (Top-Down) and Right 66% (Multi-Angle)
+        // Subtle crisp divider line between Bird's-Eye and Multi-Angle viewports (vertical in Landscape; horizontal in Portrait!)
         View divider = new View(this);
         divider.setBackgroundColor(Color.parseColor("#8000D4FF"));
-        FrameLayout.LayoutParams divLp = new FrameLayout.LayoutParams(dp(2), ViewGroup.LayoutParams.MATCH_PARENT);
-        divLp.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.34f) - dp(16);
-        divider.setLayoutParams(divLp);
+        if (ScreenOrientationHelper.isPortrait(this)) {
+            FrameLayout.LayoutParams divLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2));
+            divLp.topMargin = Math.round((getResources().getDisplayMetrics().heightPixels - dp(185)) * 0.44f);
+            divider.setLayoutParams(divLp);
+        } else {
+            FrameLayout.LayoutParams divLp = new FrameLayout.LayoutParams(dp(2), ViewGroup.LayoutParams.MATCH_PARENT);
+            divLp.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.34f) - dp(16);
+            divider.setLayoutParams(divLp);
+        }
         stage.addView(divider);
 
         // Top-Left HUD Pill (Bird's-Eye instructions)
@@ -810,17 +850,31 @@ public class MainActivity extends Activity {
 
         root.addView(stage);
 
-        // OEM-Style Bottom Camera Angles & Controls Bar
+        // OEM-Style Bottom Camera Angles & Controls Bar (scrollable in Vertical/Tesla!)
         dock360Bar = new LinearLayout(this);
         dock360Bar.setOrientation(LinearLayout.HORIZONTAL);
         dock360Bar.setGravity(Gravity.CENTER_VERTICAL);
         dock360Bar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
-        LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-        dkLp.topMargin = dp(8);
-        dock360Bar.setLayoutParams(dkLp);
-        root.addView(dock360Bar);
+        if (ScreenOrientationHelper.isPortrait(this)) {
+            HorizontalScrollView dockScroll = new HorizontalScrollView(this);
+            dockScroll.setHorizontalScrollBarEnabled(false);
+            dockScroll.setBackground(makeRounded(CARD, STROKE, 14, 1));
+            LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            dkLp.topMargin = dp(8);
+            dockScroll.setLayoutParams(dkLp);
+            dock360Bar.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            dockScroll.addView(dock360Bar);
+            root.addView(dockScroll);
+        } else {
+            dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
+            LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            dkLp.topMargin = dp(8);
+            dock360Bar.setLayoutParams(dkLp);
+            root.addView(dock360Bar);
+        }
 
         contentFrame.addView(root);
         rebuild360BottomDock();

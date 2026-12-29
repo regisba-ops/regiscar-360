@@ -177,17 +177,20 @@ public class Car3DGlView extends GLSurfaceView {
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) return true;
+        boolean verticalSplit = (h > w);
         int splitX = (int) (w * 0.34f);
+        int splitY = (int) (h * 0.44f);
 
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 lastTouchX = e.getX();
                 lastTouchY = e.getY();
-                if (e.getX() < splitX) {
+                boolean inTopDownPanel = verticalSplit ? (e.getY() < splitY) : (e.getX() < splitX);
+                if (inTopDownPanel) {
                     draggingRight = false;
                     // Interactive quadrant tap on Top-Down Bird's-Eye panel!
-                    float nx = (e.getX() / (float) splitX) - 0.5f;
-                    float ny = (e.getY() / (float) h) - 0.5f;
+                    float nx = verticalSplit ? ((e.getX() / (float) w) - 0.5f) : ((e.getX() / (float) splitX) - 0.5f);
+                    float ny = verticalSplit ? ((e.getY() / (float) splitY) - 0.5f) : ((e.getY() / (float) h) - 0.5f);
                     final int newMode;
                     if (Math.abs(nx) < 0.17f && Math.abs(ny) < 0.18f) {
                         newMode = VIEW_ORBIT_AUTO;
@@ -531,15 +534,24 @@ public class Car3DGlView extends GLSurfaceView {
             }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
 
+            boolean verticalSplit = (screenH > screenW);
             int splitX = (int) (screenW * 0.34f);
             int rightW = screenW - splitX;
+            int topH = (int) (screenH * 0.44f);
+            int bottomH = screenH - topH;
 
-            // --- VIEWPORT 1 (LEFT 34%): TOP-DOWN BIRD'S-EYE 360° VIEW ---
-            GLES20.glViewport(0, 0, splitX, screenH);
-            float leftAspect = (float) splitX / (float) screenH;
-            Matrix.perspectiveM(projM, 0, 36f, leftAspect, 0.5f, 45f);
-            // Car front faces -Z so it points straight UP on the left panel!
-            float topEyeY = 11.2f;
+            // --- VIEWPORT 1: TOP-DOWN BIRD'S-EYE 360° VIEW (Left 34% in Landscape; Top 44% in Vertical Tesla!) ---
+            int vp1W = verticalSplit ? screenW : splitX;
+            int vp1H = verticalSplit ? topH : screenH;
+            if (verticalSplit) {
+                GLES20.glViewport(0, bottomH, screenW, topH);
+            } else {
+                GLES20.glViewport(0, 0, splitX, screenH);
+            }
+            float leftAspect = (float) vp1W / (float) Math.max(1, vp1H);
+            Matrix.perspectiveM(projM, 0, verticalSplit ? 40f : 36f, leftAspect, 0.5f, 45f);
+            // Car front faces -Z so it points straight UP!
+            float topEyeY = verticalSplit ? 9.6f : 11.2f;
             Matrix.setLookAtM(viewM, 0, 0f, topEyeY, 0.01f, 0f, 0f, 0f, 0f, 0f, -1f);
             Matrix.multiplyMM(vpM, 0, projM, 0, viewM, 0);
 
@@ -560,9 +572,15 @@ public class Car3DGlView extends GLSurfaceView {
                 drawCar3D();
             }
 
-            // --- VIEWPORT 2 (RIGHT 66%): MULTI-ANGLE 3D BOWL OR SINGLE LIVE CAMERA ---
-            GLES20.glViewport(splitX, 0, rightW, screenH);
-            float rightAspect = (float) rightW / (float) screenH;
+            // --- VIEWPORT 2: MULTI-ANGLE 3D BOWL OR SINGLE LIVE CAMERA (Right 66% in Landscape; Bottom 56% in Vertical Tesla!) ---
+            int vp2W = verticalSplit ? screenW : rightW;
+            int vp2H = verticalSplit ? bottomH : screenH;
+            if (verticalSplit) {
+                GLES20.glViewport(0, 0, screenW, bottomH);
+            } else {
+                GLES20.glViewport(splitX, 0, rightW, screenH);
+            }
+            float rightAspect = (float) vp2W / (float) Math.max(1, vp2H);
             Matrix.perspectiveM(projM, 0, 44f, rightAspect, 0.3f, 65f);
 
             double yawRad = Math.toRadians(curYaw);
@@ -585,7 +603,7 @@ public class Car3DGlView extends GLSurfaceView {
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
                 drawSteeringGuidelines(false);
                 if (!isSingleCamAngle) {
-                    if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                    if (shouldUseRealisticCar()) drawRealisticCarRightViewport(vp2W, vp2H);
                     else drawCar3D();
                 }
             } else if (stitchBowl.hasStitchedBowl() && isSingleCamAngle) {
@@ -601,7 +619,7 @@ public class Car3DGlView extends GLSurfaceView {
                 GLES20.glUseProgram(program);
                 GLES20.glUniform3f(hCamPos, ex, ey, ez);
                 drawSteeringGuidelines(false);
-                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(vp2W, vp2H);
                 else drawCar3D();
             } else {
                 GLES20.glUseProgram(program);
@@ -610,7 +628,7 @@ public class Car3DGlView extends GLSurfaceView {
                     drawParkingGround(false);
                 }
                 drawSteeringGuidelines(false);
-                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(rightW, screenH);
+                if (shouldUseRealisticCar()) drawRealisticCarRightViewport(vp2W, vp2H);
                 else drawCar3D();
             }
         }
