@@ -48,6 +48,8 @@ public class StitchConfig {
     public static final int MASK_LEFT  = 4;
     public static final int MASK_RIGHT = 8;
     public static final int MASK_FRONT_LEFT = MASK_FRONT | MASK_LEFT;
+    public static final int MASK_FRONT_RIGHT = MASK_FRONT | MASK_RIGHT;
+    public static final int MASK_REAR_LEFT = MASK_REAR | MASK_LEFT;
     public static final int MASK_REAR_RIGHT = MASK_REAR | MASK_RIGHT;
     public static final int MASK_ALL = MASK_FRONT | MASK_REAR | MASK_LEFT | MASK_RIGHT;
 
@@ -81,8 +83,8 @@ public class StitchConfig {
     public final boolean[] camFlipX = new boolean[]{false, false, false, false};
     public final boolean[] camFlipY = new boolean[]{false, false, false, false};
 
-    // Calibration Lab UI state (defaults to Front + Left as requested!)
-    public int calibCamMask = MASK_FRONT_LEFT;
+    // Calibration Lab UI state (supports all 4 cameras + all 4 diagonal junctions!)
+    public int calibCamMask = MASK_ALL;
     public boolean calibXrayBlend = true;  // 50/50 overlap transparency to align lines easily
     public boolean calibShowGrid = true;
     public boolean calibShowHandles = true;
@@ -155,6 +157,161 @@ public class StitchConfig {
         for (int i = 0; i < 4; i++) {
             q[i * 2] = clampCoord(cx + (q[i * 2] - cx) * factor);
             q[i * 2 + 1] = clampCoord(cy + (q[i * 2 + 1] - cy) * factor);
+        }
+    }
+
+    /**
+     * Symmetrically mirrors Left camera corners (X -> -X) onto Right camera!
+     * Left:  P0=RearOuter, P1=FrontOuter, P2=FrontInner, P3=RearInner
+     * Right: P0=FrontOuter, P1=RearOuter, P2=RearInner, P3=FrontInner
+     */
+    public void mirrorLeftToRight() {
+        float[] l = camQuads[CAM_LEFT];
+        setQuad(CAM_RIGHT,
+                clampCoord(-l[2]), clampCoord(l[3]),   // P0 FrtExt <- L.P1
+                clampCoord(-l[0]), clampCoord(l[1]),   // P1 TrásExt <- L.P0
+                clampCoord(-l[6]), clampCoord(l[7]),   // P2 TrásCar <- L.P3
+                clampCoord(-l[4]), clampCoord(l[5]));  // P3 FrtCar <- L.P2
+        camFisheyeK1[CAM_RIGHT] = camFisheyeK1[CAM_LEFT];
+    }
+
+    /** Symmetrically mirrors Right camera corners (X -> -X) onto Left camera! */
+    public void mirrorRightToLeft() {
+        float[] r = camQuads[CAM_RIGHT];
+        setQuad(CAM_LEFT,
+                clampCoord(-r[2]), clampCoord(r[3]),
+                clampCoord(-r[0]), clampCoord(r[1]),
+                clampCoord(-r[6]), clampCoord(r[7]),
+                clampCoord(-r[4]), clampCoord(r[5]));
+        camFisheyeK1[CAM_LEFT] = camFisheyeK1[CAM_RIGHT];
+    }
+
+    /**
+     * Symmetrically mirrors Front camera corners (X -> -X, Y -> -Y) onto Rear camera!
+     * Front: P0=FarLeft, P1=FarRight, P2=NearRight, P3=NearLeft
+     * Rear:  P0=FarRight, P1=FarLeft, P2=NearLeft, P3=NearRight
+     */
+    public void mirrorFrontToRear() {
+        float[] f = camQuads[CAM_FRONT];
+        setQuad(CAM_REAR,
+                clampCoord(-f[0]), clampCoord(-f[1]),
+                clampCoord(-f[2]), clampCoord(-f[3]),
+                clampCoord(-f[4]), clampCoord(-f[5]),
+                clampCoord(-f[6]), clampCoord(-f[7]));
+        camFisheyeK1[CAM_REAR] = camFisheyeK1[CAM_FRONT];
+    }
+
+    /** Applies built-in vehicle geometry presets (0=Honda Fit Hatch, 1=SUV, 2=Sedan, 3=Picape). */
+    public void applyVehiclePreset(int presetIdx) {
+        if (presetIdx == 1) {
+            // SUV Compacto / Médio (câmeras mais altas, visão mais ampla)
+            setQuad(CAM_FRONT, -5.00f, 5.60f,  5.00f, 5.60f,  1.75f, 1.85f, -1.75f, 1.85f);
+            setQuad(CAM_REAR,   5.00f,-5.60f, -5.00f,-5.60f, -1.75f,-1.85f,  1.75f,-1.85f);
+            setQuad(CAM_LEFT,  -5.20f,-4.80f, -5.20f, 4.80f, -0.92f, 2.35f, -0.92f,-2.35f);
+            setQuad(CAM_RIGHT,  5.20f, 4.80f,  5.20f,-4.80f,  0.92f,-2.35f,  0.92f, 2.35f);
+            seamBlend = 0.18f;
+        } else if (presetIdx == 2) {
+            // Sedan Médio (comprimento maior frente/traseira)
+            setQuad(CAM_FRONT, -4.70f, 5.40f,  4.70f, 5.40f,  1.60f, 1.95f, -1.60f, 1.95f);
+            setQuad(CAM_REAR,   4.70f,-5.40f, -4.70f,-5.40f, -1.60f,-1.95f,  1.60f,-1.95f);
+            setQuad(CAM_LEFT,  -4.85f,-4.90f, -4.85f, 4.90f, -0.84f, 2.50f, -0.84f,-2.50f);
+            setQuad(CAM_RIGHT,  4.85f, 4.90f,  4.85f,-4.90f,  0.84f,-2.50f,  0.84f, 2.50f);
+            seamBlend = 0.16f;
+        } else if (presetIdx == 3) {
+            // Picape Média (caçamba longa + distância lateral maior)
+            setQuad(CAM_FRONT, -5.20f, 5.80f,  5.20f, 5.80f,  1.80f, 2.05f, -1.80f, 2.05f);
+            setQuad(CAM_REAR,   5.20f,-5.80f, -5.20f,-5.80f, -1.80f,-2.15f,  1.80f,-2.15f);
+            setQuad(CAM_LEFT,  -5.30f,-5.30f, -5.30f, 5.20f, -0.96f, 2.60f, -0.96f,-2.70f);
+            setQuad(CAM_RIGHT,  5.30f, 5.20f,  5.30f,-5.30f,  0.96f,-2.70f,  0.96f, 2.60f);
+            seamBlend = 0.20f;
+        } else {
+            // 0: Honda Fit 2007 / Hatch Compacto
+            resetAllQuads();
+            seamBlend = 0.16f;
+        }
+        for (int c = 0; c < 4; c++) {
+            camFisheyeK1[c] = 0.36f;
+            camFlipX[c] = false;
+            camFlipY[c] = false;
+        }
+        useQuadHomography = true;
+    }
+
+    private static File getPresetsFile() {
+        File dir = new File(Environment.getExternalStorageDirectory(), "RegisCar");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, "stitch_presets.json");
+    }
+
+    public boolean saveCustomPreset(String presetName) {
+        if (presetName == null || presetName.trim().isEmpty()) return false;
+        try {
+            JSONObject all = readAllCustomPresets();
+            all.put(presetName.trim(), new JSONObject(toQuadsJson()));
+            FileOutputStream fos = new FileOutputStream(getPresetsFile());
+            fos.write(all.toString(2).getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean loadCustomPreset(String presetName) {
+        try {
+            JSONObject all = readAllCustomPresets();
+            JSONObject obj = all.optJSONObject(presetName);
+            if (obj == null) return false;
+            applyQuadsJson(obj.toString());
+            if (obj.has("seamBlend")) {
+                seamBlend = (float) obj.optDouble("seamBlend", seamBlend);
+            }
+            useQuadHomography = true;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean deleteCustomPreset(String presetName) {
+        try {
+            JSONObject all = readAllCustomPresets();
+            if (!all.has(presetName)) return false;
+            all.remove(presetName);
+            FileOutputStream fos = new FileOutputStream(getPresetsFile());
+            fos.write(all.toString(2).getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public java.util.List<String> listCustomPresetNames() {
+        java.util.List<String> names = new java.util.ArrayList<String>();
+        JSONObject all = readAllCustomPresets();
+        java.util.Iterator<String> it = all.keys();
+        while (it.hasNext()) {
+            names.add(it.next());
+        }
+        java.util.Collections.sort(names);
+        return names;
+    }
+
+    private static JSONObject readAllCustomPresets() {
+        try {
+            File f = getPresetsFile();
+            if (!f.exists() || f.length() < 2) return new JSONObject();
+            BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close();
+            return new JSONObject(sb.toString());
+        } catch (Exception e) {
+            return new JSONObject();
         }
     }
 
@@ -250,7 +407,7 @@ public class StitchConfig {
             c.exposureGain = sp.getFloat("exposureGain", 1.02f);
             c.cropMargin = sp.getFloat("cropMargin", 0.04f);
             c.useQuadHomography = sp.getBoolean("useQuadHomography", true);
-            c.calibCamMask = sp.getInt("calibCamMask", MASK_FRONT_LEFT);
+            c.calibCamMask = sp.getInt("calibCamMask", MASK_ALL);
             c.calibXrayBlend = sp.getBoolean("calibXrayBlend", true);
             c.calibShowGrid = sp.getBoolean("calibShowGrid", true);
             c.calibShowHandles = sp.getBoolean("calibShowHandles", true);
@@ -331,6 +488,9 @@ public class StitchConfig {
         try {
             String[] names = new String[]{"front", "rear", "left", "right"};
             JSONObject root = new JSONObject(json);
+            if (root.has("seamBlend")) {
+                seamBlend = (float) root.optDouble("seamBlend", seamBlend);
+            }
             JSONObject cams = root.optJSONObject("cameras");
             if (cams == null) return;
             for (int c = 0; c < 4; c++) {

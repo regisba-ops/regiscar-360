@@ -1648,7 +1648,7 @@ public class MainActivity extends Activity {
 
         // Bottom-Right Legend Pill (keeps top-left F0/E1 handles 100% unobstructed!)
         TextView tvLegend = new TextView(this);
-        tvLegend.setText("Arraste cantos (F/E) ou losangos das arestas");
+        tvLegend.setText("Arraste cantos (F/T/E/D) ou losangos das arestas");
         tvLegend.setTextColor(TXT2);
         tvLegend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
         tvLegend.setTypeface(null, Typeface.BOLD);
@@ -1797,8 +1797,8 @@ public class MainActivity extends Activity {
         if (calibPanelContainer == null) return;
         calibPanelContainer.removeAllViews();
 
-        // 1. Visible Cameras Mask (starts on Front + Left!)
-        calibPanelContainer.addView(makeCalibSectionLbl("CÂMERAS VISÍVEIS NO ENCAIXE"));
+        // 1. Visible Cameras Mask — ALL 4 cameras + ALL 4 diagonal junctions!
+        calibPanelContainer.addView(makeCalibSectionLbl("EMENDAS & CÂMERAS VISÍVEIS (4 CÂMERAS)"));
         LinearLayout maskRow = new LinearLayout(this);
         maskRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
@@ -1806,10 +1806,10 @@ public class MainActivity extends Activity {
         maskRow.setLayoutParams(mrLp);
 
         final Object[][] presets = new Object[][]{
-                {"Frente+Esq", StitchConfig.MASK_FRONT_LEFT},
                 {"Todas 4", StitchConfig.MASK_ALL},
-                {"Só Frente", StitchConfig.MASK_FRONT},
-                {"Só Esq.", StitchConfig.MASK_LEFT},
+                {"Frt+Esq", StitchConfig.MASK_FRONT_LEFT},
+                {"Frt+Dir", StitchConfig.MASK_FRONT_RIGHT},
+                {"Trás+Esq", StitchConfig.MASK_REAR_LEFT},
                 {"Trás+Dir", StitchConfig.MASK_REAR_RIGHT}
         };
         for (int i = 0; i < presets.length; i++) {
@@ -1885,6 +1885,45 @@ public class MainActivity extends Activity {
         modeRow.addView(bGrid);
         modeRow.addView(bHdl);
         calibPanelContainer.addView(modeRow);
+
+        // 2B. Feather Seam Blend Slider (smooth overlap transition across all 4 junctions!)
+        LinearLayout blendRow = new LinearLayout(this);
+        blendRow.setOrientation(LinearLayout.HORIZONTAL);
+        blendRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams blLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
+        blLp.bottomMargin = dp(6);
+        blendRow.setLayoutParams(blLp);
+
+        final TextView tvBlendVal = new TextView(this);
+        tvBlendVal.setText(String.format(Locale.US, "Suavizar Emenda: %d%%", Math.round(stitchConfig.seamBlend * 100f)));
+        tvBlendVal.setTextColor(stitchConfig.calibXrayBlend ? TXT2 : GREEN);
+        tvBlendVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tvBlendVal.setTypeface(null, Typeface.BOLD);
+        blendRow.addView(tvBlendVal);
+
+        SeekBar sbBlend = new SeekBar(this);
+        sbBlend.setMax(32); // 0.04 .. 0.36
+        sbBlend.setProgress(Math.max(0, Math.min(32, Math.round((stitchConfig.seamBlend - 0.04f) * 100f))));
+        sbBlend.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sbBlend.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                stitchConfig.seamBlend = 0.04f + (progress / 100f);
+                if (stitchConfig.calibXrayBlend) {
+                    stitchConfig.calibXrayBlend = false;
+                }
+                tvBlendVal.setText(String.format(Locale.US, "Suavizar Emenda: %d%%", Math.round(stitchConfig.seamBlend * 100f)));
+                tvBlendVal.setTextColor(GREEN);
+                pushCalibUpdate(false);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+            }
+        });
+        blendRow.addView(sbBlend);
+        calibPanelContainer.addView(blendRow);
 
         // 3. Active Camera Selector (Frontal | Esquerda | Traseira | Direita)
         calibPanelContainer.addView(makeCalibSectionLbl("CÂMERA EM EDIÇÃO (4 ARESTAS X / Y)"));
@@ -2186,7 +2225,55 @@ public class MainActivity extends Activity {
         lensRow.addView(bFy);
         calibPanelContainer.addView(lensRow);
 
-        // 7. Live Magic Numbers preview + Export / Reset actions
+        // 7. Symmetry Mirror + Vehicle Profiles (1-tap Left->Right, Front->Rear & Save/Load Presets!)
+        LinearLayout symRow = new LinearLayout(this);
+        symRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32));
+        smLp.bottomMargin = dp(6);
+        symRow.setLayoutParams(smLp);
+
+        Button bMirLR = makeBtn("⇄ Esq→Dir", BTN, ACCENT);
+        bMirLR.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        bMirLR.setPadding(dp(2), 0, dp(2), 0);
+        bMirLR.setLayoutParams(lpWeight(1f, 0));
+        bMirLR.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.mirrorLeftToRight();
+                stitchConfig.calibCamMask = StitchConfig.MASK_ALL;
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+                Toast.makeText(MainActivity.this, "Lateral Esquerda espelhada para Direita!", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        Button bMirFR = makeBtn("⇅ Frt→Trás", BTN, AMBER);
+        bMirFR.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        bMirFR.setPadding(dp(2), 0, dp(2), 0);
+        bMirFR.setLayoutParams(lpWeight(1f, 4));
+        bMirFR.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.mirrorFrontToRear();
+                stitchConfig.calibCamMask = StitchConfig.MASK_ALL;
+                pushCalibUpdate(true);
+                rebuildCalibControlPanel();
+                Toast.makeText(MainActivity.this, "Frontal espelhada para Traseira!", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        Button bPresets = makeBtn("📁 Perfis / Carro", Color.parseColor("#1D334A"), GREEN);
+        bPresets.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+        bPresets.setPadding(dp(4), 0, dp(4), 0);
+        bPresets.setLayoutParams(lpWeight(1.25f, 4));
+        bPresets.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openStitchPresetsDialog(); }
+        });
+
+        symRow.addView(bMirLR);
+        symRow.addView(bMirFR);
+        symRow.addView(bPresets);
+        calibPanelContainer.addView(symRow);
+
+        // 8. Live Magic Numbers preview + Export / Reset actions
         tvCalibMagicPreview = new TextView(this);
         tvCalibMagicPreview.setTextColor(TXT2);
         tvCalibMagicPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
@@ -2246,6 +2333,75 @@ public class MainActivity extends Activity {
         q[calibSelectedCorner * 2 + 1] = StitchConfig.clampCoord(q[calibSelectedCorner * 2 + 1] + dy);
         pushCalibUpdate(true);
         refreshCalibLiveValuesUi();
+    }
+
+    private void openStitchPresetsDialog() {
+        final java.util.List<String> saved = stitchConfig.listCustomPresetNames();
+        final String[] builtIns = new String[]{
+                "Preset: Honda Fit 2007 (Hatch Compacto)",
+                "Preset: SUV Compacto / Médio",
+                "Preset: Sedan Médio",
+                "Preset: Picape Média"
+        };
+        final int total = builtIns.length + saved.size() + 1;
+        String[] items = new String[total];
+        for (int i = 0; i < builtIns.length; i++) items[i] = builtIns[i];
+        for (int i = 0; i < saved.size(); i++) items[builtIns.length + i] = "★ Meu Perfil: " + saved.get(i);
+        items[total - 1] = "+ Salvar Calibração Atual como Novo Perfil...";
+
+        new AlertDialog.Builder(this)
+                .setTitle("Perfis de Calibração 360° por Veículo")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (which < builtIns.length) {
+                            stitchConfig.applyVehiclePreset(which);
+                            stitchConfig.calibCamMask = StitchConfig.MASK_ALL;
+                            pushCalibUpdate(true);
+                            rebuildCalibControlPanel();
+                            Toast.makeText(MainActivity.this, "Aplicado: " + builtIns[which], Toast.LENGTH_SHORT).show();
+                        } else if (which < builtIns.length + saved.size()) {
+                            String name = saved.get(which - builtIns.length);
+                            if (stitchConfig.loadCustomPreset(name)) {
+                                stitchConfig.calibCamMask = StitchConfig.MASK_ALL;
+                                pushCalibUpdate(true);
+                                rebuildCalibControlPanel();
+                                Toast.makeText(MainActivity.this, "Perfil carregado: " + name, Toast.LENGTH_SHORT).show();
+                            }
+                        } else {
+                            openSaveStitchPresetDialog();
+                        }
+                    }
+                })
+                .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    private void openSaveStitchPresetDialog() {
+        final android.widget.EditText et = new android.widget.EditText(this);
+        String defaultName = (activeCarProfile != null && activeCarProfile.name != null && !activeCarProfile.name.isEmpty())
+                ? activeCarProfile.name : "Honda Fit 2007";
+        et.setText(defaultName);
+        et.setHint("Nome do perfil (ex: Honda Fit 2007 Garagem)");
+        et.setSingleLine(true);
+        et.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+        new AlertDialog.Builder(this)
+                .setTitle("Salvar Perfil de Calibração 360°")
+                .setMessage("Salva os 4 cantos (X, Y), fisheye k1 e suavização das emendas das 4 câmeras em /sdcard/RegisCar/stitch_presets.json:")
+                .setView(et)
+                .setPositiveButton("Salvar Perfil", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        String nm = et.getText().toString().trim();
+                        if (nm.isEmpty()) nm = "Meu Carro 360";
+                        if (stitchConfig.saveCustomPreset(nm)) {
+                            Toast.makeText(MainActivity.this, "Perfil salvo: " + nm, Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(MainActivity.this, "Erro ao salvar perfil", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
     }
 
     private void pushCalibUpdate(boolean saveToDisk) {
