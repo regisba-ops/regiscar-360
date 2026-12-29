@@ -332,6 +332,7 @@ public class Car3DGlView extends GLSurfaceView {
 
         private volatile boolean realisticCarMode = true;
         private volatile boolean hasRealisticForCurrentCar = true;
+        private String realisticSetId = "fit2007";
 
         private final boolean transparentBg;
         private final SurfaceReadyListener surfaceReadyCb;
@@ -419,12 +420,22 @@ public class Car3DGlView extends GLSurfaceView {
             this.paintB = Color.blue(p.paintColor) / 255f;
             String id = p.id != null ? p.id.toLowerCase(java.util.Locale.US) : "";
             String nm = p.name != null ? p.name.toLowerCase(java.util.Locale.US) : "";
-            this.hasRealisticForCurrentCar = id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007");
+            String nextSet = "";
+            if (id.contains("tucson") || nm.contains("tucson")) {
+                nextSet = "tucson2018";
+            } else if (id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007")) {
+                nextSet = "fit2007";
+            }
+            this.hasRealisticForCurrentCar = !nextSet.isEmpty();
+            boolean setChanged = !nextSet.isEmpty() && !nextSet.equals(this.realisticSetId);
+            if (!nextSet.isEmpty()) {
+                this.realisticSetId = nextSet;
+            }
             String nextColor = (p.paintColorId == null || p.paintColorId.isEmpty())
                     ? RealisticCarRecolorer.COLOR_ORIGINAL : p.paintColorId;
             boolean colorChanged = !nextColor.equalsIgnoreCase(this.curPaintColorId);
             this.curPaintColorId = nextColor;
-            if (colorChanged && fitTexturesLoaded) {
+            if ((colorChanged || setChanged) && fitTexturesLoaded && hasRealisticForCurrentCar) {
                 uploadAllRealisticTextures();
             }
         }
@@ -695,10 +706,11 @@ public class Car3DGlView extends GLSurfaceView {
         }
 
         private void uploadAllRealisticTextures() {
+            boolean isTucson = "tucson2018".equals(realisticSetId);
             // Upload non-plate angles (Top, Left, Right) with current Garage paint color
-            uploadResourceTex(TEX_TOP, R.drawable.fit2007_top, null, null, false);
-            uploadResourceTex(TEX_LEFT, R.drawable.fit2007_left, null, null, false);
-            uploadResourceTex(TEX_RIGHT, R.drawable.fit2007_right, null, null, false);
+            uploadResourceTex(TEX_TOP, isTucson ? R.drawable.tucson2018_top : R.drawable.fit2007_top, null, null, false);
+            uploadResourceTex(TEX_LEFT, isTucson ? R.drawable.tucson2018_left : R.drawable.fit2007_left, null, null, false);
+            uploadResourceTex(TEX_RIGHT, isTucson ? R.drawable.tucson2018_right : R.drawable.fit2007_right, null, null, false);
 
             // Upload plate texture + all 6 front/rear/3D angles stamped with user's REAL license plate!
             uploadStampedPlateTextures();
@@ -717,32 +729,34 @@ public class Car3DGlView extends GLSurfaceView {
                 GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, plateBmp, 0);
             }
 
-            // 2. Exact pixel-measured normalized 4-corner quads [TLx,TLy, TRx,TRy, BRx,BRy, BLx,BLy] on Fit 2007 photos
-            float[] frontPoly = new float[]{
-                    0.376f, 0.728f,  0.620f, 0.728f,  0.620f, 0.808f,  0.376f, 0.808f
-            };
-            float[] rearPoly = new float[]{
-                    0.402f, 0.502f,  0.597f, 0.502f,  0.597f, 0.583f,  0.402f, 0.583f
-            };
-            float[] front3dPoly = new float[]{
-                    0.084f, 0.715f,  0.184f, 0.753f,  0.184f, 0.826f,  0.084f, 0.788f
-            };
-            float[] front3dMirrorPoly = new float[]{
-                    1f - 0.184f, 0.753f,  1f - 0.084f, 0.715f,  1f - 0.084f, 0.788f,  1f - 0.184f, 0.826f
-            };
-            float[] rear3dPoly = new float[]{
-                    0.094f, 0.450f,  0.218f, 0.486f,  0.213f, 0.560f,  0.096f, 0.520f
-            };
-            float[] rear3dMirrorPoly = new float[]{
-                    1f - 0.218f, 0.486f,  1f - 0.094f, 0.450f,  1f - 0.096f, 0.520f,  1f - 0.213f, 0.560f
-            };
+            boolean isTucson = "tucson2018".equals(realisticSetId);
 
-            uploadResourceTex(TEX_FRONT, R.drawable.fit2007_front, plateBmp, frontPoly, false);
-            uploadResourceTex(TEX_REAR, R.drawable.fit2007_rear, plateBmp, rearPoly, false);
-            uploadResourceTex(TEX_3D_FRONT, R.drawable.fit2007_3d_front, plateBmp, front3dPoly, false);
-            uploadResourceTex(TEX_3D_FRONT_MIRROR, R.drawable.fit2007_3d_front, plateBmp, front3dMirrorPoly, true);
-            uploadResourceTex(TEX_3D_REAR, R.drawable.fit2007_3d_rear, plateBmp, rear3dPoly, false);
-            uploadResourceTex(TEX_3D_REAR_MIRROR, R.drawable.fit2007_3d_rear, plateBmp, rear3dMirrorPoly, true);
+            // 2. Exact pixel-measured normalized 4-corner quads [TLx,TLy, TRx,TRy, BRx,BRy, BLx,BLy]
+            float[] frontPoly = isTucson
+                    ? new float[]{ 0.405f, 0.714f,  0.592f, 0.714f,  0.592f, 0.808f,  0.405f, 0.808f }
+                    : new float[]{ 0.376f, 0.728f,  0.620f, 0.728f,  0.620f, 0.808f,  0.376f, 0.808f };
+            float[] rearPoly = isTucson
+                    ? new float[]{ 0.354f, 0.546f,  0.646f, 0.546f,  0.646f, 0.616f,  0.354f, 0.616f }
+                    : new float[]{ 0.402f, 0.502f,  0.597f, 0.502f,  0.597f, 0.583f,  0.402f, 0.583f };
+            float[] front3dPoly = isTucson
+                    ? new float[]{ 0.044f, 0.700f,  0.146f, 0.736f,  0.143f, 0.798f,  0.045f, 0.758f }
+                    : new float[]{ 0.084f, 0.715f,  0.184f, 0.753f,  0.184f, 0.826f,  0.084f, 0.788f };
+            float[] front3dMirrorPoly = isTucson
+                    ? new float[]{ 1f - 0.146f, 0.736f,  1f - 0.044f, 0.700f,  1f - 0.045f, 0.758f,  1f - 0.143f, 0.798f }
+                    : new float[]{ 1f - 0.184f, 0.753f,  1f - 0.084f, 0.715f,  1f - 0.084f, 0.788f,  1f - 0.184f, 0.826f };
+            float[] rear3dPoly = isTucson
+                    ? new float[]{ 0.100f, 0.562f,  0.229f, 0.594f,  0.223f, 0.658f,  0.097f, 0.625f }
+                    : new float[]{ 0.094f, 0.450f,  0.218f, 0.486f,  0.213f, 0.560f,  0.096f, 0.520f };
+            float[] rear3dMirrorPoly = isTucson
+                    ? new float[]{ 1f - 0.229f, 0.594f,  1f - 0.100f, 0.562f,  1f - 0.097f, 0.625f,  1f - 0.223f, 0.658f }
+                    : new float[]{ 1f - 0.218f, 0.486f,  1f - 0.094f, 0.450f,  1f - 0.096f, 0.520f,  1f - 0.213f, 0.560f };
+
+            uploadResourceTex(TEX_FRONT, isTucson ? R.drawable.tucson2018_front : R.drawable.fit2007_front, plateBmp, frontPoly, false);
+            uploadResourceTex(TEX_REAR, isTucson ? R.drawable.tucson2018_rear : R.drawable.fit2007_rear, plateBmp, rearPoly, false);
+            uploadResourceTex(TEX_3D_FRONT, isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, plateBmp, front3dPoly, false);
+            uploadResourceTex(TEX_3D_FRONT_MIRROR, isTucson ? R.drawable.tucson2018_3d_front : R.drawable.fit2007_3d_front, plateBmp, front3dMirrorPoly, true);
+            uploadResourceTex(TEX_3D_REAR, isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, plateBmp, rear3dPoly, false);
+            uploadResourceTex(TEX_3D_REAR_MIRROR, isTucson ? R.drawable.tucson2018_3d_rear : R.drawable.fit2007_3d_rear, plateBmp, rear3dMirrorPoly, true);
 
             if (plateBmp != null) plateBmp.recycle();
         }

@@ -295,6 +295,7 @@ public class CarProfileSync {
         l.add(fromMetadata("honda_crv_2015_prata", "Honda CR-V 2015 Prata", "SUV Médio • 4ª Geração (RM) • Prata Metálico"));
         l.add(fromMetadata("honda_civic_prata", "Honda Civic G10 Prata", "Sedan Esportivo • Prata Metálico"));
         l.add(fromMetadata("kia_sportage_2015_cinza", "Kia Sportage 2015 Cinza", "SUV Médio • 3ª Geração • Cinza Metálico"));
+        l.add(fromMetadata("hyundai_new_tucson_2018_prata", "Hyundai New Tucson 2018 Prata", "SUV Médio • Geração TL • Prata Metálico", "original"));
 
         // Top 50 Brasil 2026 (todos os modelos da Garagem + catálogo expandido)
         l.add(fromMetadata("top01_fiat_strada", "#1 Fiat Strada — Vermelho", "Picape • Vermelho Montecarlo"));

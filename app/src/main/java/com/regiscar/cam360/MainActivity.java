@@ -435,7 +435,8 @@ public class MainActivity extends Activity {
                 car3dView.setRealisticCarMode(stitchConfig.useRealisticCar);
             }
             if (calibOverlayView != null) {
-                calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+                calibOverlayView.setShowRealisticTopCar(hasRealisticPackForActiveCar());
+                calibOverlayView.setRealisticCarSetId(getActiveRealisticSetId());
                 calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
             }
             update360HudLabel();
@@ -880,11 +881,20 @@ public class MainActivity extends Activity {
         rebuild360BottomDock();
     }
 
-    private boolean isActiveCarHondaFit2007() {
+    private String getActiveRealisticSetId() {
+        if (activeCarProfile == null) return "fit2007";
+        String id = activeCarProfile.id != null ? activeCarProfile.id.toLowerCase(Locale.US) : "";
+        String nm = activeCarProfile.name != null ? activeCarProfile.name.toLowerCase(Locale.US) : "";
+        if (id.contains("tucson") || nm.contains("tucson")) return "tucson2018";
+        return "fit2007";
+    }
+
+    private boolean hasRealisticPackForActiveCar() {
         if (activeCarProfile == null) return true;
         String id = activeCarProfile.id != null ? activeCarProfile.id.toLowerCase(Locale.US) : "";
         String nm = activeCarProfile.name != null ? activeCarProfile.name.toLowerCase(Locale.US) : "";
-        return id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007");
+        return id.contains("honda_fit") || nm.contains("honda fit 2007") || nm.contains("fit 2007")
+                || id.contains("tucson") || nm.contains("tucson");
     }
 
     private void update360HudLabel() {
@@ -900,7 +910,7 @@ public class MainActivity extends Activity {
             case Car3DGlView.VIEW_ORBIT_AUTO: modeName = "Giro 360° Automático"; break;
             default: modeName = "3D Frontal"; break;
         }
-        String visualTag = (stitchConfig != null && stitchConfig.useRealisticCar && isActiveCarHondaFit2007())
+        String visualTag = (stitchConfig != null && stitchConfig.useRealisticCar && hasRealisticPackForActiveCar())
                 ? "Foto Realista" : "Modelo 3D";
         String colorSuffix = "";
         if (!RealisticCarRecolorer.COLOR_ORIGINAL.equalsIgnoreCase(activeCarProfile.paintColorId)) {
@@ -942,17 +952,17 @@ public class MainActivity extends Activity {
             dock360Bar.addView(b);
         }
 
-        // Toggle Realistic Photo vs 3D Model (Honda Fit 2007 Prata photorealistic multi-angle sprites!)
-        boolean realOn = (stitchConfig != null && stitchConfig.useRealisticCar && isActiveCarHondaFit2007());
+        // Toggle Realistic Photo vs 3D Model (Honda Fit 2007 & Hyundai New Tucson 2018 photorealistic multi-angle sprites!)
+        boolean realOn = (stitchConfig != null && stitchConfig.useRealisticCar && hasRealisticPackForActiveCar());
         Button bReal = makeBtn(realOn ? "★ Realista" : "◆ Modo 3D",
                 realOn ? ACCENT : BTN, realOn ? BG : ACCENT);
         bReal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         bReal.setLayoutParams(lpWeight(1.05f, 5));
         bReal.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (!isActiveCarHondaFit2007()) {
+                if (!hasRealisticPackForActiveCar()) {
                     Toast.makeText(MainActivity.this,
-                            "Fotos realistas disponíveis inicialmente para Honda Fit 2007 Prata (selecione-o em Carro)",
+                            "Fotos realistas disponíveis para Honda Fit 2007 e Hyundai New Tucson 2018 (selecione-os em Carro)",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -1625,7 +1635,8 @@ public class MainActivity extends Activity {
                     }
                     shown++;
                     boolean isSel = p.id != null && p.id.equals(activeId);
-                    boolean isFitReal = p.id != null && p.id.toLowerCase(Locale.US).contains("honda_fit");
+                    String pidLow = p.id != null ? p.id.toLowerCase(Locale.US) : "";
+                    boolean isFitReal = pidLow.contains("honda_fit") || pidLow.contains("tucson");
 
                     LinearLayout row = new LinearLayout(MainActivity.this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1689,9 +1700,11 @@ public class MainActivity extends Activity {
                             CarProfileSync.saveActiveCarProfile(activeCarProfile);
                             if (car3dView != null) car3dView.setCarProfile(activeCarProfile);
                             if (calibOverlayView != null) {
-                                calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+                                calibOverlayView.setShowRealisticTopCar(hasRealisticPackForActiveCar());
+                                calibOverlayView.setRealisticCarSetId(getActiveRealisticSetId());
                                 calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
                             }
+                            rebuild360BottomDock();
                             update360HudLabel();
                             Toast.makeText(MainActivity.this, "Modelo 360 atualizado: " + activeCarProfile.name, Toast.LENGTH_SHORT).show();
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
@@ -1854,7 +1867,8 @@ public class MainActivity extends Activity {
         calibOverlayView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         calibOverlayView.setConfig(stitchConfig);
-        calibOverlayView.setShowRealisticTopCar(isActiveCarHondaFit2007());
+        calibOverlayView.setShowRealisticTopCar(hasRealisticPackForActiveCar());
+        calibOverlayView.setRealisticCarSetId(getActiveRealisticSetId());
         if (activeCarProfile != null) {
             calibOverlayView.setPaintColorId(activeCarProfile.paintColorId);
         }

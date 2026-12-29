@@ -60,6 +60,7 @@ public class StitchHandlesOverlayView extends View {
     private final RectF tmpRect = new RectF();
     private Bitmap fitTopBmp;
     private String currentPaintColorId = RealisticCarRecolorer.COLOR_ORIGINAL;
+    private String currentRealisticSetId = "fit2007";
     private boolean showRealisticTopCar = true;
 
     public StitchHandlesOverlayView(Context context) {
@@ -92,6 +93,16 @@ public class StitchHandlesOverlayView extends View {
         reloadTopCarBitmap(RealisticCarRecolorer.COLOR_ORIGINAL);
     }
 
+    public void setRealisticCarSetId(String setId) {
+        String next = (setId == null || setId.isEmpty()) ? "fit2007" : setId;
+        if (next.equals(currentRealisticSetId) && fitTopBmp != null && !fitTopBmp.isRecycled()) {
+            return;
+        }
+        currentRealisticSetId = next;
+        reloadTopCarBitmap(currentPaintColorId);
+        invalidate();
+    }
+
     public void setPaintColorId(String colorId) {
         String next = (colorId == null || colorId.isEmpty()) ? RealisticCarRecolorer.COLOR_ORIGINAL : colorId;
         if (next.equalsIgnoreCase(currentPaintColorId) && fitTopBmp != null && !fitTopBmp.isRecycled()) {
@@ -107,7 +118,8 @@ public class StitchHandlesOverlayView extends View {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inMutable = true;
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            Bitmap bmp = BitmapFactory.decodeResource(getResources(), R.drawable.fit2007_top, opts);
+            int resId = "tucson2018".equals(currentRealisticSetId) ? R.drawable.tucson2018_top : R.drawable.fit2007_top;
+            Bitmap bmp = BitmapFactory.decodeResource(getResources(), resId, opts);
             if (bmp != null) {
                 if (!bmp.isMutable()) {
                     Bitmap mut = bmp.copy(Bitmap.Config.ARGB_8888, true);
