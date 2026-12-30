@@ -266,6 +266,9 @@ public class MainActivity extends Activity {
         });
         stitchConfig = StitchConfig.load(this);
         StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse, stitchConfig.reverseExitFrontSec);
+        StitchConfig.syncTurnSignalConfigFile(this, stitchConfig.turnSignalCameraOnLauncher,
+                stitchConfig.turnSignalHoldMs, stitchConfig.turnSignalSuppressOem,
+                stitchConfig.quadPreset, stitchConfig.layoutMode);
         plateText = PlateGenerator.readSavedRegisCarPlate();
         plateCity = PlateGenerator.readSavedPlateCity();
         plateStyle = PlateGenerator.readSavedPlateStyle();
@@ -1543,8 +1546,123 @@ public class MainActivity extends Activity {
         revRow.addView(bRevTest);
         col.addView(revRow);
 
+        // Turn-Signal & Hazard Side Cameras on Launcher Home & Cockpit (12V Trigger Wire & CANBUS!)
+        TextView lblTurn = new TextView(this);
+        lblTurn.setText("CÂMERAS NAS SETAS & PISCA-ALERTA (SINAL 12V / CANBUS → HOME & COCKPIT)");
+        lblTurn.setTextColor(ACCENT);
+        lblTurn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        lblTurn.setTypeface(null, Typeface.BOLD);
+        lblTurn.setPadding(0, dp(10), 0, dp(4));
+        col.addView(lblTurn);
+
+        LinearLayout turnRow1 = new LinearLayout(this);
+        turnRow1.setOrientation(LinearLayout.HORIZONTAL);
+        turnRow1.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+
+        Button bTurnOn = makeBtn(stitchConfig.turnSignalCameraOnLauncher ? "Câm. nas Setas: ON" : "Câm. nas Setas: OFF",
+                stitchConfig.turnSignalCameraOnLauncher ? GREEN : BTN, stitchConfig.turnSignalCameraOnLauncher ? BG : TXT1);
+        bTurnOn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bTurnOn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
+        bTurnOn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.turnSignalCameraOnLauncher = !stitchConfig.turnSignalCameraOnLauncher;
+                stitchConfig.save(MainActivity.this);
+                rebuildCalibDrawer();
+                Toast.makeText(MainActivity.this,
+                        stitchConfig.turnSignalCameraOnLauncher
+                                ? "Câmeras laterais ATIVADAS nas setas e pisca-alerta (Home & Cockpit)!"
+                                : "Câmeras nas setas desativadas na Launcher.",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+
+        String holdLbl = String.format(Locale.US, "Hold 12V: %.1fs", stitchConfig.turnSignalHoldMs / 1000.0);
+        Button bTurnHold = makeBtn(holdLbl, BTN, ACCENT);
+        bTurnHold.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bTurnHold.setLayoutParams(lpWeight(0.95f, 5));
+        bTurnHold.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.turnSignalHoldMs = (stitchConfig.turnSignalHoldMs <= 1500) ? 2000
+                        : (stitchConfig.turnSignalHoldMs <= 2000 ? 3000 : 1500);
+                stitchConfig.save(MainActivity.this);
+                rebuildCalibDrawer();
+            }
+        });
+
+        Button bTurnOem = makeBtn(stitchConfig.turnSignalSuppressOem ? "Ocultar 360 Orig: ON" : "Ocultar 360 Orig: OFF",
+                stitchConfig.turnSignalSuppressOem ? Color.parseColor("#113247") : BTN, ACCENT);
+        bTurnOem.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        bTurnOem.setLayoutParams(lpWeight(1.1f, 5));
+        bTurnOem.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stitchConfig.turnSignalSuppressOem = !stitchConfig.turnSignalSuppressOem;
+                stitchConfig.save(MainActivity.this);
+                rebuildCalibDrawer();
+            }
+        });
+        turnRow1.addView(bTurnOn);
+        turnRow1.addView(bTurnHold);
+        turnRow1.addView(bTurnOem);
+        col.addView(turnRow1);
+
+        // Live test buttons for Left / Right / Hazard directly on Launcher Home!
+        LinearLayout turnTestRow = new LinearLayout(this);
+        turnTestRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams ttrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        ttrLp.topMargin = dp(5);
+        turnTestRow.setLayoutParams(ttrLp);
+
+        Button bTestL = makeBtn("◀ Testar Esq.", BTN, GREEN);
+        bTestL.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bTestL.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bTestL.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { fireTurnSignalTestOnLauncher(1); }
+        });
+
+        Button bTestR = makeBtn("Testar Dir. ▶", BTN, GREEN);
+        bTestR.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bTestR.setLayoutParams(lpWeight(1f, 5));
+        bTestR.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { fireTurnSignalTestOnLauncher(2); }
+        });
+
+        Button bTestH = makeBtn("⚠ Pisca-Alerta", Color.parseColor("#2A2210"), AMBER);
+        bTestH.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        bTestH.setLayoutParams(lpWeight(1.1f, 5));
+        bTestH.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { fireTurnSignalTestOnLauncher(3); }
+        });
+
+        turnTestRow.addView(bTestL);
+        turnTestRow.addView(bTestR);
+        turnTestRow.addView(bTestH);
+        col.addView(turnTestRow);
+
         sv.addView(col);
         calibDrawerHolder.addView(sv);
+    }
+
+    private void fireTurnSignalTestOnLauncher(final int sigState) {
+        if (!stitchConfig.turnSignalCameraOnLauncher) {
+            stitchConfig.turnSignalCameraOnLauncher = true;
+            stitchConfig.save(this);
+        }
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(home);
+        } catch (Exception ignored) {}
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    Intent i = new Intent("com.regiscar.action.TEST_TURN_SIGNAL");
+                    i.putExtra("extra_turnsignals", sigState);
+                    i.putExtra("duration_ms", 7000);
+                    sendBroadcast(i);
+                } catch (Exception ignored) {}
+            }
+        }, 450);
     }
 
     private interface SliderCb {

@@ -64,6 +64,9 @@ public class StitchConfig {
     public boolean useRealisticCar = true;     // true = Photorealistic car sprites (Honda Fit 2007 Prata), false = 3D model
     public boolean autoOpenOnReverse = true;   // Auto-open RegisCar 360 on K4811 reverse gear (R)
     public int reverseExitFrontSec = 0;        // 0 = exit immediately when leaving R, 5 = show Front camera 5s then exit
+    public boolean turnSignalCameraOnLauncher = false; // Default OFF — user enables in 360 settings!
+    public int turnSignalHoldMs = 2000;        // 12V blinking wire hold/debounce window (1500 / 2000 / 3000 ms)
+    public boolean turnSignalSuppressOem = true; // Dismiss OEM 360 fullscreen popup when turn signal fires
 
     public float fisheyeK1 = 0.36f;       // Global radial fisheye undistortion strength (0.0 .. 0.75)
     public float ipmScale = 1.00f;        // Bird's-Eye IPM projection zoom (0.60 .. 1.60)
@@ -400,6 +403,9 @@ public class StitchConfig {
             c.useRealisticCar = sp.getBoolean("useRealisticCar", true);
             c.autoOpenOnReverse = sp.getBoolean("autoOpenOnReverse", true);
             c.reverseExitFrontSec = sp.getInt("reverseExitFrontSec", 0);
+            c.turnSignalCameraOnLauncher = sp.getBoolean("turnSignalCameraOnLauncher", false);
+            c.turnSignalHoldMs = sp.getInt("turnSignalHoldMs", 2000);
+            c.turnSignalSuppressOem = sp.getBoolean("turnSignalSuppressOem", true);
             c.fisheyeK1 = sp.getFloat("fisheyeK1", 0.36f);
             c.ipmScale = sp.getFloat("ipmScale", 1.00f);
             c.seamBlend = sp.getFloat("seamBlend", 0.16f);
@@ -436,6 +442,9 @@ public class StitchConfig {
                     .putBoolean("useRealisticCar", useRealisticCar)
                     .putBoolean("autoOpenOnReverse", autoOpenOnReverse)
                     .putInt("reverseExitFrontSec", reverseExitFrontSec)
+                    .putBoolean("turnSignalCameraOnLauncher", turnSignalCameraOnLauncher)
+                    .putInt("turnSignalHoldMs", turnSignalHoldMs)
+                    .putBoolean("turnSignalSuppressOem", turnSignalSuppressOem)
                     .putFloat("fisheyeK1", fisheyeK1)
                     .putFloat("ipmScale", ipmScale)
                     .putFloat("seamBlend", seamBlend)
@@ -450,6 +459,7 @@ public class StitchConfig {
                     .putString("camQuadsJson", quadJson)
                     .apply();
             syncReverseFlagFile(autoOpenOnReverse, reverseExitFrontSec);
+            syncTurnSignalConfigFile(ctx, turnSignalCameraOnLauncher, turnSignalHoldMs, turnSignalSuppressOem, quadPreset, layoutMode);
             writeQuadsFile(quadJson);
         } catch (Exception ignored) {}
     }
@@ -553,6 +563,35 @@ public class StitchConfig {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Writes a shared JSON config so REGISCAR Launcher (Home & Cockpit) respects the 360 turn-signal camera setting! */
+    public static void syncTurnSignalConfigFile(Context ctx, boolean enabled, int holdMs, boolean suppressOem,
+                                                int quadPreset, int layoutMode) {
+        try {
+            File dir = new File(Environment.getExternalStorageDirectory(), "RegisCar");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "360_turn_signal.json");
+            JSONObject o = new JSONObject();
+            o.put("enabled", enabled);
+            o.put("holdMs", Math.max(1000, Math.min(5000, holdMs)));
+            o.put("suppressOem", suppressOem);
+            o.put("quadPreset", quadPreset);
+            o.put("layoutMode", layoutMode);
+            o.put("updatedAt", System.currentTimeMillis());
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(o.toString().getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+            if (ctx != null) {
+                android.content.Intent b = new android.content.Intent("com.regiscar.cam360.TURN_SIGNAL_CFG_CHANGED");
+                b.putExtra("enabled", enabled);
+                b.putExtra("holdMs", holdMs);
+                b.putExtra("suppressOem", suppressOem);
+                b.putExtra("quadPreset", quadPreset);
+                ctx.sendBroadcast(b);
+            }
+        } catch (Exception ignored) {}
     }
 
     /** Writes a tiny shared flag file ("1:0" or "1:5") so RegisCar Launcher knows auto-reverse + front delay! */
