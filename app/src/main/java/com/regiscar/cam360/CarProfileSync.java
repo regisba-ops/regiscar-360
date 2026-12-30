@@ -336,6 +336,7 @@ public class CarProfileSync {
         l.add(fromMetadata("honda_civic_prata", "Honda Civic G10 Prata", "Sedan Esportivo • Prata Metálico"));
         l.add(fromMetadata("kia_sportage_2015_cinza", "Kia Sportage 2015 Cinza", "SUV Médio • 3ª Geração • Cinza Metálico"));
         l.add(fromMetadata("hyundai_new_tucson_2018_prata", "Hyundai New Tucson 2018 Prata", "SUV Médio • Geração TL • Prata Metálico", "original"));
+        l.add(fromMetadata("vw_polo_comfortline_2018_preto", "VW Polo Comfortline 2018 Preto", "Hatchback • 200 TSI Comfortline • Preto Ninja", "preto"));
 
         // Top 50 Brasil 2026 (todos os modelos da Garagem + catálogo expandido)
         l.add(fromMetadata("top01_fiat_strada", "#1 Fiat Strada — Vermelho", "Picape • Vermelho Montecarlo"));
