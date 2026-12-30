@@ -167,10 +167,21 @@ public class MainActivity extends Activity {
     // Top bar views
     private LinearLayout tabsBar;
     private TextView tvQrPill;
+    private TextView tvRecPill;
     private FrameLayout contentFrame;
+
+    // DVR Recorder & Storage Management (v2.3.0)
+    private DvrConfig dvrConfig;
+    private DvrRecorderManager dvrRecorder;
+    private volatile byte[] latestAvmNv21 = null;
+    private volatile int latestAvmW = 0, latestAvmH = 0;
+    private Button btnDvrTabRec;
+    private Button btnDvrTabLockActive;
+    private TextView tvDvrRecBanner;
 
     // DVR tab state
     private boolean filterEvidenceOnly = false;
+    private String selectedFolderFilter = "all"; // all, kept, dvr-full, dvr-front, dvr-rear, dvr-left, dvr-right
     private String selectedDate = "";
     private DvrScanner.MediaEntry currentVideo = null;
     private int currentZoomMode = 0; // 0=4Cams, 1=Front(TL), 2=Rear(TR), 3=Left(BL), 4=Right(BR)
@@ -181,7 +192,7 @@ public class MainActivity extends Activity {
     private boolean isDraggingSeek = false;
     private SeekBar seekBar;
     private TextView tvVideoMeta, tvTimeInfo, tvVideoEmpty;
-    private Button btnPlayPause, btnSpeed;
+    private Button btnPlayPause, btnSpeed, btnDvrKeepToggle;
     private LinearLayout zoomBar, dateChipsRow, videoListContainer;
 
     // Plate tab state
@@ -226,6 +237,33 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         updateManager = new UpdateManager(this);
+        dvrConfig = new DvrConfig(this);
+        dvrRecorder = new DvrRecorderManager(this, dvrConfig, new DvrRecorderManager.FrameProvider() {
+            @Override public Bitmap grabLatestCameraBitmap() {
+                return grabBitmapForDvrRecorder();
+            }
+            @Override public boolean isSourceVertical1x4() {
+                return latestAvmH >= latestAvmW * 2 && latestAvmW > 0;
+            }
+        }, new DvrRecorderManager.Listener() {
+            @Override public void onDvrStateChanged(final boolean recording, final String statusText, final File currentFile, final long elapsedSec) {
+                ui.post(new Runnable() {
+                    @Override public void run() { updateDvrRecButtonsUi(recording, statusText, elapsedSec); }
+                });
+            }
+            @Override public void onSegmentSaved(final File savedFile, final DvrConfig.CleanupReport cleanup) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        String extra = "";
+                        if (cleanup != null && (cleanup.deletedByAge > 0 || cleanup.deletedBySpace > 0)) {
+                            extra = " (Reciclados: " + (cleanup.deletedByAge + cleanup.deletedBySpace) + " antigos)";
+                        }
+                        Toast.makeText(MainActivity.this, "🎬 Clipe salvo: " + savedFile.getName() + extra, Toast.LENGTH_SHORT).show();
+                        rescanMediaAsync();
+                    }
+                });
+            }
+        });
         stitchConfig = StitchConfig.load(this);
         StitchConfig.syncReverseFlagFile(stitchConfig.autoOpenOnReverse, stitchConfig.reverseExitFrontSec);
         plateText = PlateGenerator.readSavedRegisCarPlate();
@@ -297,6 +335,15 @@ public class MainActivity extends Activity {
             }
 
             @Override public void onAvmYuvFrame(byte[] nv21Data, int width, int height) {
+                // Keep latest camera frame cached for real-time DVR recording across all tabs!
+                if (nv21Data != null && nv21Data.length > 0 && (dvrRecorder != null && dvrRecorder.isRecording())) {
+                    if (latestAvmNv21 == null || latestAvmNv21.length != nv21Data.length) {
+                        latestAvmNv21 = new byte[nv21Data.length];
+                    }
+                    System.arraycopy(nv21Data, 0, latestAvmNv21, 0, nv21Data.length);
+                    latestAvmW = width;
+                    latestAvmH = height;
+                }
                 if (activeTab == TAB_360 && car3dView != null) {
                     car3dView.pushAvmYuvFrame(nv21Data, width, height);
                 } else if (activeTab == TAB_LIVE && liveAvmImage != null && !convertingLiveAvm) {
@@ -355,6 +402,15 @@ public class MainActivity extends Activity {
             }, 8000);
         } else {
             rescanMediaAsync();
+            if (dvrConfig != null && dvrConfig.isAutoRecordEnabled()) {
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (!isFinishing() && dvrRecorder != null && !dvrRecorder.isRecording()) {
+                            toggleDvrRecording();
+                        }
+                    }
+                }, 1500);
+            }
         }
     }
 
@@ -529,6 +585,9 @@ public class MainActivity extends Activity {
             reverseReceiver = null;
         }
         stopBg360Feed();
+        if (dvrRecorder != null && dvrRecorder.isRecording()) {
+            dvrRecorder.stopRecording();
+        }
         releaseMediaPlayer();
         if (liveCam != null) liveCam.release();
         if (avmBridge != null) avmBridge.disconnect();
@@ -594,7 +653,14 @@ public class MainActivity extends Activity {
         tabsBar = new LinearLayout(this);
         tabsBar.setOrientation(LinearLayout.HORIZONTAL);
 
+        tvRecPill = makePill("● REC", Color.parseColor("#3B1219"), Color.parseColor("#FF5252"));
+        tvRecPill.setBackground(makeRounded(Color.parseColor("#3B1219"), Color.parseColor("#FF5252"), 12, 1));
+        tvRecPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleDvrRecording(); }
+        });
+
         tvQrPill = makePill("QR Celular", CARD, ACCENT);
+        addMarginStart(tvQrPill, 6);
         tvQrPill.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openQrTransferDialog(); }
         });
@@ -612,9 +678,20 @@ public class MainActivity extends Activity {
         });
 
         TextView btnHome = makePill("Home", CARD, TXT2);
+        HomeButtonHelper.styleHomeButton(this, btnHome, "Home");
+        btnHome.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
         addMarginStart(btnHome, 6);
         btnHome.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { finish(); }
+            @Override public void onClick(View v) {
+                try {
+                    Intent h = new Intent(Intent.ACTION_MAIN);
+                    h.addCategory(Intent.CATEGORY_HOME);
+                    h.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(h);
+                } catch (Exception e) {
+                    finish();
+                }
+            }
         });
 
         if (!isPort) {
@@ -623,6 +700,7 @@ public class MainActivity extends Activity {
             tbLp.rightMargin = dp(10);
             tabsBar.setLayoutParams(tbLp);
             top.addView(tabsBar);
+            top.addView(tvRecPill);
             top.addView(tvQrPill);
             top.addView(btnOpen360);
             top.addView(btnUpdate);
@@ -632,6 +710,7 @@ public class MainActivity extends Activity {
             View spTop = new View(this);
             spTop.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
             top.addView(spTop);
+            top.addView(tvRecPill);
             top.addView(tvQrPill);
             top.addView(btnOpen360);
             top.addView(btnUpdate);
@@ -699,6 +778,9 @@ public class MainActivity extends Activity {
     private void renderActiveTab() {
         ui.removeCallbacks(avmAutoTimeoutTask);
         stopBg360Feed();
+        if (dvrRecorder != null && dvrRecorder.isRecording()) {
+            dvrRecorder.stopRecording();
+        }
         releaseMediaPlayer();
         if (car3dView != null) {
             try { car3dView.onPause(); } catch (Exception ignored) {}
@@ -2849,59 +2931,447 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    // ---- TAB 0: DVR VIDEOS + 4-QUADRANT ZOOM PLAYER ----
+    // ---- DVR RECORDER HELPERS & SETTINGS MODAL (v2.3.0) ----
+    private Bitmap grabBitmapForDvrRecorder() {
+        try {
+            byte[] nv21 = latestAvmNv21;
+            int w = latestAvmW, h = latestAvmH;
+            if (nv21 != null && nv21.length > 0 && w > 0 && h > 0) {
+                android.graphics.YuvImage yuv = new android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, w, h, null);
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                yuv.compressToJpeg(new android.graphics.Rect(0, 0, w, h), 78, baos);
+                byte[] jpg = baos.toByteArray();
+                return BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (liveTexture != null && liveTexture.isAvailable()) {
+                return liveTexture.getBitmap(1280, 720);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void toggleDvrRecording() {
+        if (dvrRecorder == null || dvrConfig == null) return;
+        if (dvrRecorder.isRecording()) {
+            dvrRecorder.stopRecording();
+            Toast.makeText(this, "Gravação DVR encerrada e salva!", Toast.LENGTH_SHORT).show();
+            rescanMediaAsync();
+            return;
+        }
+        // Connect AVM camera bridge so real 4-channel AHD frames feed the recorder!
+        try {
+            if (avmBridge != null && !avmBridge.isStreaming()) avmBridge.connect();
+        } catch (Throwable ignored) {}
+        DvrConfig.StorageOption st = dvrConfig.resolveActiveStorage();
+        String mode = dvrConfig.getRecordMode();
+        Toast.makeText(this,
+                "● Iniciando gravação DVR em " + st.label + " → /RegisCar/DVR/" + DvrConfig.getModeShortBadge(mode) + "/",
+                Toast.LENGTH_LONG).show();
+        dvrRecorder.startRecording();
+    }
+
+    private void updateDvrRecButtonsUi(boolean recording, String statusText, long elapsedSec) {
+        if (tvRecPill != null) {
+            if (recording) {
+                tvRecPill.setText("■ REC " + DvrRecorderManager.fmtDuration(elapsedSec));
+                tvRecPill.setTextColor(Color.WHITE);
+                tvRecPill.setBackground(makeRounded(Color.parseColor("#E53935"), Color.parseColor("#FF8A80"), 12, 2));
+            } else {
+                tvRecPill.setText("● REC");
+                tvRecPill.setTextColor(Color.parseColor("#FF5252"));
+                tvRecPill.setBackground(makeRounded(Color.parseColor("#3B1219"), Color.parseColor("#FF5252"), 12, 1));
+            }
+        }
+        if (btnDvrTabRec != null) {
+            if (recording) {
+                btnDvrTabRec.setText("■ Parar REC (" + DvrRecorderManager.fmtDuration(elapsedSec) + ")");
+                btnDvrTabRec.setBackground(makeRounded(Color.parseColor("#E53935"), Color.parseColor("#FF8A80"), 10, 2));
+                btnDvrTabRec.setTextColor(Color.WHITE);
+            } else {
+                btnDvrTabRec.setText("● Gravar DVR");
+                btnDvrTabRec.setBackground(makeRounded(Color.parseColor("#103528"), GREEN, 10, 1));
+                btnDvrTabRec.setTextColor(GREEN);
+            }
+        }
+        if (btnDvrTabLockActive != null) {
+            btnDvrTabLockActive.setVisibility(recording ? View.VISIBLE : View.GONE);
+            boolean locked = dvrRecorder != null && dvrRecorder.isCurrentClipProtected();
+            btnDvrTabLockActive.setText(locked ? "🔒 Mantido!" : "🔒 Manter Clipe");
+        }
+        if (tvDvrRecBanner != null) {
+            if (recording) {
+                tvDvrRecBanner.setText(statusText + "  •  " + dvrConfig.resolveActiveStorage().getSpaceSummary());
+                tvDvrRecBanner.setTextColor(Color.parseColor("#FF8A80"));
+            } else {
+                DvrConfig.StorageOption st = dvrConfig.resolveActiveStorage();
+                tvDvrRecBanner.setText("Modo: " + DvrConfig.getModeDisplayLabel(dvrConfig.getRecordMode())
+                        + "  •  " + st.label + " (" + st.getSpaceSummary() + ")"
+                        + "  •  Retenção: " + DvrConfig.getRetentionLabel(dvrConfig.getRetentionHours())
+                        + " / Auto-limpeza <" + dvrConfig.getMinFreePercent() + "%");
+                tvDvrRecBanner.setTextColor(TXT2);
+            }
+        }
+    }
+
+    private void openDvrSettingsModal() {
+        if (dvrConfig == null) return;
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(16), dp(14), dp(16), dp(14));
+        sv.addView(root);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+
+        TextView ttl = new TextView(this);
+        ttl.setText("🎬 CONFIGURAÇÕES DE GRAVAÇÃO DVR — REGISCAR 360°");
+        ttl.setTextColor(ACCENT);
+        ttl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        ttl.setTypeface(null, Typeface.BOLD);
+        ttl.setPadding(0, 0, 0, dp(10));
+        root.addView(ttl);
+
+        // 1. Storage unit selector (SDCard + Pendrive USB 1 + Pendrive USB 2)
+        TextView lblStore = new TextView(this);
+        lblStore.setText("1. UNIDADE DE GRAVAÇÃO (MEMÓRIA INTERNA OU ATÉ 2 PENDRIVES USB):");
+        lblStore.setTextColor(AMBER);
+        lblStore.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lblStore.setTypeface(null, Typeface.BOLD);
+        lblStore.setPadding(0, dp(4), 0, dp(6));
+        root.addView(lblStore);
+
+        String curSlot = dvrConfig.getStorageSlot();
+        List<DvrConfig.StorageOption> storages = DvrConfig.discoverStorageOptions();
+        for (final DvrConfig.StorageOption so : storages) {
+            boolean sel = so.slotId.equals(curSlot);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(makeRounded(sel ? Color.parseColor("#113247") : CARD,
+                    sel ? ACCENT : (so.available ? STROKE : Color.parseColor("#2A2226")), 12, sel ? 2 : 1));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(6);
+            row.setLayoutParams(rlp);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView t1 = new TextView(this);
+            t1.setText((sel ? "✓ " : "") + so.label);
+            t1.setTextColor(so.available ? TXT1 : TXT2);
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            t1.setTypeface(null, Typeface.BOLD);
+            col.addView(t1);
+
+            TextView t2 = new TextView(this);
+            t2.setText(so.available
+                    ? (so.getSpaceSummary() + (so.getFreePercent() <= dvrConfig.getMinFreePercent() ? "  ⚠ ABAIXO DE 10% (Auto-limpeza ativa)" : ""))
+                    : "Pendrive não detectado nesta porta USB");
+            t2.setTextColor(so.available ? (so.getFreePercent() <= 10 ? AMBER : GREEN) : TXT2);
+            t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            col.addView(t2);
+            row.addView(col);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (!so.available) {
+                        Toast.makeText(MainActivity.this, "Conecte um pendrive nesta porta USB primeiro!", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    dvrConfig.setStorageSlot(so.slotId);
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    openDvrSettingsModal();
+                    updateDvrRecButtonsUi(dvrRecorder != null && dvrRecorder.isRecording(), "", 0);
+                }
+            });
+            root.addView(row);
+        }
+
+        // 2. Camera mode & separate organized folders
+        TextView lblMode = new TextView(this);
+        lblMode.setText("2. CÂMERAS GRAVADAS & PASTA ORGANIZADA:");
+        lblMode.setTextColor(AMBER);
+        lblMode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lblMode.setTypeface(null, Typeface.BOLD);
+        lblMode.setPadding(0, dp(10), 0, dp(6));
+        root.addView(lblMode);
+
+        String curMode = dvrConfig.getRecordMode();
+        for (final String m : DvrConfig.ALL_MODES) {
+            boolean sel = m.equals(curMode);
+            Button b = makeBtn((sel ? "✓ " : "") + DvrConfig.getModeDisplayLabel(m),
+                    sel ? ACCENT : BTN, sel ? BG : TXT1);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+            blp.bottomMargin = dp(6);
+            b.setLayoutParams(blp);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dvrConfig.setRecordMode(m);
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    openDvrSettingsModal();
+                    updateDvrRecButtonsUi(dvrRecorder != null && dvrRecorder.isRecording(), "", 0);
+                }
+            });
+            root.addView(b);
+        }
+
+        // 3. Clip segment duration (1, 3, 5 min)
+        TextView lblSeg = new TextView(this);
+        lblSeg.setText("3. DURAÇÃO DE CADA ARQUIVO DE VÍDEO (LOOP):");
+        lblSeg.setTextColor(AMBER);
+        lblSeg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lblSeg.setTypeface(null, Typeface.BOLD);
+        lblSeg.setPadding(0, dp(8), 0, dp(6));
+        root.addView(lblSeg);
+
+        LinearLayout segRow = new LinearLayout(this);
+        segRow.setOrientation(LinearLayout.HORIZONTAL);
+        segRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        int curSeg = dvrConfig.getSegmentMinutes();
+        int[] segOpts = new int[]{1, 3, 5};
+        for (int i = 0; i < segOpts.length; i++) {
+            final int sm = segOpts[i];
+            boolean sel = (sm == curSeg);
+            Button b = makeBtn(sm + " min", sel ? ACCENT : BTN, sel ? BG : TXT1);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            b.setLayoutParams(lp);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dvrConfig.setSegmentMinutes(sm);
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    openDvrSettingsModal();
+                }
+            });
+            segRow.addView(b);
+        }
+        root.addView(segRow);
+
+        // 4. Retention duration + 10% free-space recycling rule
+        TextView lblRet = new TextView(this);
+        lblRet.setText("4. TEMPO DE RETENÇÃO + LIMPEZA AUTOMÁTICA AO ATINGIR 10% LIVRE (PRESERVANDO '🔒 MANTER'):");
+        lblRet.setTextColor(AMBER);
+        lblRet.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        lblRet.setTypeface(null, Typeface.BOLD);
+        lblRet.setPadding(0, dp(10), 0, dp(6));
+        root.addView(lblRet);
+
+        int[] retOpts = new int[]{24, 72, 168, 360, 720, 0};
+        String[] retLbls = new String[]{"24h", "3 dias", "7 dias", "15 dias", "30 dias", "Sem limite"};
+        int curRet = dvrConfig.getRetentionHours();
+        for (int r = 0; r < 2; r++) {
+            LinearLayout rr = new LinearLayout(this);
+            rr.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+            rlp.bottomMargin = dp(6);
+            rr.setLayoutParams(rlp);
+            for (int c = 0; c < 3; c++) {
+                int idx = r * 3 + c;
+                final int rh = retOpts[idx];
+                boolean sel = (rh == curRet);
+                Button b = makeBtn(retLbls[idx], sel ? GREEN : BTN, sel ? BG : TXT1);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (c > 0) lp.leftMargin = dp(6);
+                b.setLayoutParams(lp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        dvrConfig.setRetentionHours(rh);
+                        if (dlgRef[0] != null) dlgRef[0].dismiss();
+                        openDvrSettingsModal();
+                        updateDvrRecButtonsUi(dvrRecorder != null && dvrRecorder.isRecording(), "", 0);
+                    }
+                });
+                rr.addView(b);
+            }
+            root.addView(rr);
+        }
+
+        // Auto-record checkbox
+        final android.widget.CheckBox cbAuto = new android.widget.CheckBox(this);
+        cbAuto.setText("Iniciar gravação DVR automaticamente ao abrir o RegisCar 360°");
+        cbAuto.setTextColor(TXT1);
+        cbAuto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        cbAuto.setChecked(dvrConfig.isAutoRecordEnabled());
+        cbAuto.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dvrConfig.setAutoRecordEnabled(cbAuto.isChecked()); }
+        });
+        root.addView(cbAuto);
+
+        // Clean now + Close row
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        arLp.topMargin = dp(10);
+        actRow.setLayoutParams(arLp);
+
+        Button btnCleanNow = makeBtn("🧹 Executar Limpeza Agora (10%)", BTN, AMBER);
+        btnCleanNow.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f));
+        btnCleanNow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                DvrConfig.CleanupReport rep = dvrConfig.enforceRetentionAndSpaceQuota();
+                Toast.makeText(MainActivity.this,
+                        "Limpeza concluída: " + rep.deletedByAge + " por tempo, " + rep.deletedBySpace
+                                + " por espaço (<10%), " + rep.skippedProtected + " mantidos protegidos! Livre: " + rep.freePercentAfter + "%",
+                        Toast.LENGTH_LONG).show();
+                rescanMediaAsync();
+            }
+        });
+        actRow.addView(btnCleanNow);
+
+        Button btnOk = makeBtn("Concluir", ACCENT, BG);
+        LinearLayout.LayoutParams okLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f);
+        okLp.leftMargin = dp(8);
+        btnOk.setLayoutParams(okLp);
+        btnOk.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (dlgRef[0] != null) dlgRef[0].dismiss(); }
+        });
+        actRow.addView(btnOk);
+        root.addView(actRow);
+
+        dlgRef[0] = new AlertDialog.Builder(this).setView(sv).create();
+        dlgRef[0].show();
+    }
+
+    // ---- TAB 0: DVR VIDEOS + RECORDER CONTROLS + 4-QUADRANT ZOOM PLAYER ----
     private void renderDvrTab() {
-        LinearLayout split = new LinearLayout(this);
-        split.setOrientation(LinearLayout.HORIZONTAL);
-        split.setLayoutParams(new FrameLayout.LayoutParams(
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Left list panel (34%)
+        // Top DVR Recorder Control Strip (Start/Stop REC + Protect Active Clip + Config DVR + Space Info!)
+        LinearLayout recStrip = new LinearLayout(this);
+        recStrip.setOrientation(LinearLayout.HORIZONTAL);
+        recStrip.setGravity(Gravity.CENTER_VERTICAL);
+        recStrip.setPadding(dp(12), dp(8), dp(12), dp(8));
+        recStrip.setBackground(makeRounded(CARD, STROKE, 14, 1));
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.bottomMargin = dp(10);
+        recStrip.setLayoutParams(rsLp);
+
+        btnDvrTabRec = makeBtn("● Gravar DVR", Color.parseColor("#103528"), GREEN);
+        btnDvrTabRec.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+        btnDvrTabRec.setPadding(dp(14), 0, dp(14), 0);
+        btnDvrTabRec.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleDvrRecording(); }
+        });
+        recStrip.addView(btnDvrTabRec);
+
+        btnDvrTabLockActive = makeBtn("🔒 Manter Clipe", Color.parseColor("#2A2210"), AMBER);
+        LinearLayout.LayoutParams laLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        laLp.leftMargin = dp(8);
+        btnDvrTabLockActive.setLayoutParams(laLp);
+        btnDvrTabLockActive.setPadding(dp(12), 0, dp(12), 0);
+        btnDvrTabLockActive.setVisibility(View.GONE);
+        btnDvrTabLockActive.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (dvrRecorder != null) {
+                    dvrRecorder.protectActiveClipNow();
+                    btnDvrTabLockActive.setText("🔒 Mantido!");
+                    Toast.makeText(MainActivity.this, "🔒 Clipe atual marcado como MANTER (nunca será apagado automaticamente)!", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        recStrip.addView(btnDvrTabLockActive);
+
+        tvDvrRecBanner = new TextView(this);
+        tvDvrRecBanner.setTextColor(TXT2);
+        tvDvrRecBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvDvrRecBanner.setSingleLine(true);
+        tvDvrRecBanner.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rbLp.leftMargin = dp(10);
+        rbLp.rightMargin = dp(10);
+        tvDvrRecBanner.setLayoutParams(rbLp);
+        recStrip.addView(tvDvrRecBanner);
+
+        Button btnDvrCfg = makeBtn("⚙ Config. DVR", BTN, ACCENT);
+        btnDvrCfg.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+        btnDvrCfg.setPadding(dp(14), 0, dp(14), 0);
+        btnDvrCfg.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openDvrSettingsModal(); }
+        });
+        recStrip.addView(btnDvrCfg);
+        outer.addView(recStrip);
+
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Left list panel (35%)
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
         left.setPadding(dp(12), dp(12), dp(12), dp(12));
         left.setBackground(makeRounded(CARD, STROKE, 16, 1));
-        left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.34f));
+        left.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.35f));
 
-        // Filter pills row
-        LinearLayout filterRow = new LinearLayout(this);
-        filterRow.setOrientation(LinearLayout.HORIZONTAL);
-        filterRow.setLayoutParams(new LinearLayout.LayoutParams(
+        // Folder & Keep filter bar (scrollable chips: Todos, 🔒 Mantidos, dvr-full, dvr-front, dvr-rear, dvr-left, dvr-right)
+        LinearLayout filterTopRow = new LinearLayout(this);
+        filterTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterTopRow.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
 
-        final Button bAll = makeBtn("Todos", !filterEvidenceOnly ? ACCENT : BTN, !filterEvidenceOnly ? BG : TXT1);
-        bAll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        final Button bEv = makeBtn("★ Evidências", filterEvidenceOnly ? AMBER : BTN, filterEvidenceOnly ? BG : AMBER);
-        LinearLayout.LayoutParams evLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f);
-        evLp.leftMargin = dp(6);
-        bEv.setLayoutParams(evLp);
+        HorizontalScrollView fHsv = new HorizontalScrollView(this);
+        fHsv.setHorizontalScrollBarEnabled(false);
+        fHsv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        LinearLayout folderBar = new LinearLayout(this);
+        folderBar.setOrientation(LinearLayout.HORIZONTAL);
+        final String[][] folderFilters = new String[][]{
+                {"all", "Todos"},
+                {"kept", "🔒 Mantidos"},
+                {"dvr-full", "dvr-full"},
+                {"dvr-front", "dvr-front"},
+                {"dvr-rear", "dvr-rear"},
+                {"dvr-left", "dvr-left"},
+                {"dvr-right", "dvr-right"}
+        };
+        for (int i = 0; i < folderFilters.length; i++) {
+            final String fKey = folderFilters[i][0];
+            String fLbl = folderFilters[i][1];
+            boolean sel = fKey.equals(selectedFolderFilter);
+            TextView ch = new TextView(this);
+            ch.setText(fLbl);
+            ch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            ch.setTypeface(null, Typeface.BOLD);
+            ch.setGravity(Gravity.CENTER);
+            ch.setPadding(dp(10), 0, dp(10), 0);
+            int bgc = sel ? ("kept".equals(fKey) ? AMBER : ACCENT) : BTN;
+            int fgc = sel ? BG : ("kept".equals(fKey) ? AMBER : TXT1);
+            ch.setBackground(makeRounded(bgc, sel ? bgc : STROKE, 10, 1));
+            ch.setTextColor(fgc);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            if (i > 0) clp.leftMargin = dp(5);
+            ch.setLayoutParams(clp);
+            ch.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    selectedFolderFilter = fKey;
+                    filterEvidenceOnly = "kept".equals(fKey);
+                    renderDvrTab();
+                }
+            });
+            folderBar.addView(ch);
+        }
+        fHsv.addView(folderBar);
+        filterTopRow.addView(fHsv);
+
         Button bScan = makeBtn("↻", BTN, ACCENT);
-        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT);
         scLp.leftMargin = dp(6);
         bScan.setLayoutParams(scLp);
-
-        bAll.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                filterEvidenceOnly = false;
-                renderDvrTab();
-            }
-        });
-        bEv.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                filterEvidenceOnly = true;
-                renderDvrTab();
-            }
-        });
         bScan.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                Toast.makeText(MainActivity.this, "Buscando gravações no USB e memória...", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "Buscando gravações na Memória Interna e Pendrives USB...", Toast.LENGTH_SHORT).show();
                 rescanMediaAsync();
             }
         });
-        filterRow.addView(bAll);
-        filterRow.addView(bEv);
-        filterRow.addView(bScan);
-        left.addView(filterRow);
+        filterTopRow.addView(bScan);
+        left.addView(filterTopRow);
 
         // Date chips horizontal scroll
         HorizontalScrollView hsv = new HorizontalScrollView(this);
@@ -3061,12 +3531,12 @@ public class MainActivity extends Activity {
         bSnap.setLayoutParams(lpWeight(0.95f, 6));
         bSnap.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { captureVideoFrameSnapshot(); } });
 
-        Button bProtect = makeBtn("★ Proteger", BTN, AMBER);
-        bProtect.setLayoutParams(lpWeight(1.25f, 6));
-        bProtect.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { protectCurrentVideo(); } });
+        btnDvrKeepToggle = makeBtn("🔒 Manter", BTN, AMBER);
+        btnDvrKeepToggle.setLayoutParams(lpWeight(1.3f, 6));
+        btnDvrKeepToggle.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { protectCurrentVideo(); } });
 
         Button bDl = makeBtn("Celular QR", BTN, ACCENT);
-        bDl.setLayoutParams(lpWeight(1.25f, 6));
+        bDl.setLayoutParams(lpWeight(1.2f, 6));
         bDl.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { openQrTransferDialog(); } });
 
         ctrlRow.addView(bRew);
@@ -3074,12 +3544,14 @@ public class MainActivity extends Activity {
         ctrlRow.addView(bFwd);
         ctrlRow.addView(btnSpeed);
         ctrlRow.addView(bSnap);
-        ctrlRow.addView(bProtect);
+        ctrlRow.addView(btnDvrKeepToggle);
         ctrlRow.addView(bDl);
         right.addView(ctrlRow);
 
         split.addView(right);
-        contentFrame.addView(split);
+        outer.addView(split);
+        contentFrame.addView(outer);
+        updateDvrRecButtonsUi(dvrRecorder != null && dvrRecorder.isRecording(), "", 0);
         refreshDvrListUi();
     }
 
@@ -3165,8 +3637,13 @@ public class MainActivity extends Activity {
 
         List<DvrScanner.MediaEntry> filtered = new ArrayList<DvrScanner.MediaEntry>();
         for (DvrScanner.MediaEntry v : sr.videos) {
-            if (filterEvidenceOnly) {
+            if ("kept".equals(selectedFolderFilter) || filterEvidenceOnly) {
                 if (v.isProtected) filtered.add(v);
+            } else if (!"all".equals(selectedFolderFilter)) {
+                if (selectedFolderFilter.equals(v.folderTag)
+                        && (selectedDate.isEmpty() || selectedDate.equals(v.dateFolder))) {
+                    filtered.add(v);
+                }
             } else {
                 if (selectedDate.isEmpty() || selectedDate.equals(v.dateFolder)) filtered.add(v);
             }
@@ -3174,9 +3651,9 @@ public class MainActivity extends Activity {
 
         if (filtered.isEmpty()) {
             TextView emp = new TextView(this);
-            emp.setText(filterEvidenceOnly
-                    ? "Nenhuma evidência protegida ainda.\nReproduza um vídeo e toque em ★ Proteger para salvá-lo em definitivo."
-                    : "Nenhum vídeo DVR encontrado.\nVerifique se o pendrive (/storage/udisk/ivicar/video) está conectado.");
+            emp.setText("kept".equals(selectedFolderFilter)
+                    ? "Nenhum vídeo marcado como 🔒 MANTER ainda.\nSelecione qualquer gravação e toque em '🔒 Manter' para protegê-la da limpeza automática!"
+                    : "Nenhum vídeo encontrado nesta pasta (" + selectedFolderFilter + ").\nToque em '● Gravar DVR' acima para começar a gravar!");
             emp.setTextColor(TXT2);
             emp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             emp.setPadding(dp(8), dp(16), dp(8), dp(8));
@@ -3190,21 +3667,21 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(dp(10), dp(8), dp(10), dp(8));
             row.setBackground(makeRounded(playing ? Color.parseColor("#0E2D3D") : BTN,
-                    playing ? ACCENT : STROKE, 10, playing ? 2 : 1));
+                    playing ? ACCENT : (item.isProtected ? AMBER : STROKE), 10, playing ? 2 : 1));
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             rlp.bottomMargin = dp(6);
             row.setLayoutParams(rlp);
 
             TextView t1 = new TextView(this);
-            t1.setText((item.isProtected ? "★ " : "") + item.timeLabel + "  •  " + item.getSizeDisplay());
+            t1.setText((item.isProtected ? "🔒 MANTER • " : "") + item.timeLabel + "  •  " + item.getSizeDisplay());
             t1.setTextColor(playing ? ACCENT : (item.isProtected ? AMBER : TXT1));
-            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             t1.setTypeface(null, Typeface.BOLD);
             row.addView(t1);
 
             TextView t2 = new TextView(this);
-            t2.setText(item.dateFolder + "  •  " + item.name + "  •  " + item.sourceTag);
+            t2.setText("📁 " + item.folderTag + "  •  " + item.sourceTag + "  •  " + item.dateFolder);
             t2.setTextColor(TXT2);
             t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             t2.setSingleLine(true);
@@ -3214,12 +3691,22 @@ public class MainActivity extends Activity {
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     currentVideo = item;
+                    updateKeepButtonLabel();
                     refreshDvrListUi();
                     startPlayback(item);
                 }
             });
             videoListContainer.addView(row);
         }
+        updateKeepButtonLabel();
+    }
+
+    private void updateKeepButtonLabel() {
+        if (btnDvrKeepToggle == null) return;
+        boolean kept = currentVideo != null && DvrConfig.isFileKept(currentVideo.file);
+        btnDvrKeepToggle.setText(kept ? "🔒 Mantido" : "🔓 Manter");
+        btnDvrKeepToggle.setTextColor(kept ? BG : AMBER);
+        btnDvrKeepToggle.setBackground(makeRounded(kept ? AMBER : BTN, AMBER, 10, 1));
     }
 
     private void startPlayback(final DvrScanner.MediaEntry entry) {
@@ -3345,31 +3832,13 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Selecione um vídeo primeiro", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (currentVideo.isProtected) {
-            Toast.makeText(this, "Este vídeo já está salvo na pasta de Evidências!", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        final DvrScanner.MediaEntry target = currentVideo;
-        Toast.makeText(this, "Copiando para Evidências protegidas...", Toast.LENGTH_SHORT).show();
-        bg.execute(new Runnable() {
-            @Override public void run() {
-                try {
-                    final File dst = DvrScanner.copyToEvidence(target);
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            Toast.makeText(MainActivity.this, "Protegido com sucesso: " + dst.getName(), Toast.LENGTH_LONG).show();
-                            rescanMediaAsync();
-                        }
-                    });
-                } catch (final Exception e) {
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            Toast.makeText(MainActivity.this, "Erro ao proteger vídeo: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
-            }
-        });
+        boolean nowKept = DvrConfig.toggleKeepFile(currentVideo.file);
+        Toast.makeText(this,
+                nowKept ? "🔒 Vídeo marcado como MANTER — protegido contra limpeza automática (10% / tempo)!"
+                        : "🔓 Status MANTER removido — este vídeo voltará a entrar na limpeza automática.",
+                Toast.LENGTH_LONG).show();
+        updateKeepButtonLabel();
+        rescanMediaAsync();
     }
 
     // ---- TAB 1: PHOTOS GALLERY ----
@@ -3465,14 +3934,25 @@ public class MainActivity extends Activity {
         if (b != null) iv.setImageBitmap(b);
         box.addView(iv);
 
+        final boolean isKept = DvrConfig.isFileKept(pic.file);
         new AlertDialog.Builder(this)
-                .setTitle(pic.dateFolder + " • " + pic.timeLabel + " (" + pic.getSizeDisplay() + ")")
+                .setTitle((isKept ? "🔒 MANTER • " : "") + pic.dateFolder + " • " + pic.timeLabel + " (" + pic.getSizeDisplay() + ")")
                 .setView(box)
-                .setPositiveButton("Baixar no Celular (QR)", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) { openQrTransferDialog(); }
+                .setPositiveButton(isKept ? "🔓 Remover MANTER" : "🔒 Marcar MANTER", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        boolean nk = DvrConfig.toggleKeepFile(pic.file);
+                        Toast.makeText(MainActivity.this,
+                                nk ? "🔒 Foto marcada como MANTER (não será apagada)!" : "🔓 Status MANTER removido da foto.",
+                                Toast.LENGTH_SHORT).show();
+                        rescanMediaAsync();
+                    }
                 })
                 .setNeutralButton("Excluir", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
+                        if (DvrConfig.isFileKept(pic.file)) {
+                            Toast.makeText(MainActivity.this, "Remova o status 🔒 MANTER antes de excluir!", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
                         if (pic.file.delete()) {
                             Toast.makeText(MainActivity.this, "Foto excluída", Toast.LENGTH_SHORT).show();
                             rescanMediaAsync();

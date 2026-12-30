@@ -17,9 +17,10 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Discovers all 360 DVR recordings (.ts/.mp4) and snapshots (.jpg/.png) across USB drives
- * (/storage/udisk/ivicar/video, /storage/udiskh/ivicar/video, etc.) and internal storage,
- * plus protected evidence files in /sdcard/RegisCar/360_evidencias/.
+ * Discovers all 360 DVR recordings (.mp4/.ts) and snapshots (.jpg/.png) across:
+ *  - Internal SDCard (/sdcard/RegisCar/DVR/dvr-full, dvr-front, dvr-rear, dvr-left, dvr-right)
+ *  - Up to 2 mounted USB pendrives (<usb>/RegisCar/DVR/dvr-full, dvr-front, ..., and ivicar/video)
+ *  - Protected evidence files (/sdcard/RegisCar/360_evidencias) + KEEP ("Manter") lock registry
  */
 public class DvrScanner {
 
@@ -27,15 +28,17 @@ public class DvrScanner {
         public final String id;
         public final File file;
         public final String name;
-        public final String dateFolder; // e.g. "2026-12-26"
-        public final String timeLabel;  // e.g. "08:14:19"
+        public final String dateFolder; // e.g. "2026-12-30"
+        public final String timeLabel;  // e.g. "14:22:10"
         public final long sizeBytes;
         public final long lastModified;
         public final boolean isVideo;
-        public final boolean isProtected;
-        public final String sourceTag;  // "USB", "Interno", "Evidência"
+        public final boolean isProtected; // true when marked MANTER / protected evidence
+        public final String sourceTag;    // "SDCard", "USB 1", "USB 2", "Evidência"
+        public final String folderTag;    // "dvr-full", "dvr-front", "dvr-rear", "dvr-left", "dvr-right", "ivicar", "evidencia"
 
-        public MediaEntry(File file, String dateFolder, String timeLabel, boolean isVideo, boolean isProtected, String sourceTag) {
+        public MediaEntry(File file, String dateFolder, String timeLabel, boolean isVideo,
+                          boolean isProtected, String sourceTag, String folderTag) {
             this.file = file;
             this.id = Integer.toHexString(file.getAbsolutePath().hashCode());
             this.name = file.getName();
@@ -46,6 +49,7 @@ public class DvrScanner {
             this.isVideo = isVideo;
             this.isProtected = isProtected;
             this.sourceTag = sourceTag;
+            this.folderTag = folderTag == null ? "dvr-full" : folderTag;
         }
 
         public String getSizeDisplay() {
@@ -73,45 +77,33 @@ public class DvrScanner {
     public static ScanResult scanAll() {
         ScanResult res = new ScanResult();
         Set<String> seenPaths = new HashSet<String>();
-        List<File> videoRoots = new ArrayList<File>();
-        List<File> photoRoots = new ArrayList<File>();
+        Set<String> keepPaths = DvrConfig.loadKeepPaths();
 
         File sd = Environment.getExternalStorageDirectory();
-        // Protected evidences directory
-        File evDir = getEvidenceDir();
-        scanDir(evDir, seenPaths, res, true, "Evidência");
+        // 1. Protected evidences directory
+        scanDir(getEvidenceDir(), seenPaths, keepPaths, res, true, "Evidência", "evidencia");
 
-        // Internal ivicar folders
-        videoRoots.add(new File(sd, "ivicar/video"));
-        videoRoots.add(new File(sd, "Video"));
-        videoRoots.add(new File(sd, "RegisCar/videos"));
-        photoRoots.add(new File(sd, "ivicar/picture"));
+        // 2. REGISCAR 360 organized DVR folders on Internal SDCard (dvr-full, dvr-front, dvr-rear, dvr-left, dvr-right)
+        for (String mode : DvrConfig.ALL_MODES) {
+            scanDir(new File(sd, "RegisCar/DVR/" + mode), seenPaths, keepPaths, res, false, "SDCard", mode);
+        }
 
-        // Scan all mounted USB / SD volumes under /storage and /mnt/media_rw
-        String[] mountBases = new String[]{"/storage", "/mnt/media_rw"};
-        for (String base : mountBases) {
-            File bDir = new File(base);
-            File[] kids = bDir.listFiles();
-            if (kids == null) continue;
-            for (File k : kids) {
-                String n = k.getName().toLowerCase(Locale.US);
-                if (n.equals("emulated") || n.equals("self") || n.equals("sdcard") || n.equals("user") || n.equals("pass_through")) {
-                    continue;
-                }
-                if (k.isDirectory() && k.canRead()) {
-                    videoRoots.add(new File(k, "ivicar/video"));
-                    photoRoots.add(new File(k, "ivicar/picture"));
-                }
+        // Legacy internal folders
+        scanDir(new File(sd, "ivicar/video"), seenPaths, keepPaths, res, false, "SDCard", "ivicar");
+        scanDir(new File(sd, "Video"), seenPaths, keepPaths, res, false, "SDCard", "dvr-full");
+        scanDir(new File(sd, "RegisCar/videos"), seenPaths, keepPaths, res, false, "SDCard", "dvr-full");
+        scanDir(new File(sd, "ivicar/picture"), seenPaths, keepPaths, res, false, "SDCard", "fotos");
+
+        // 3. All mounted USB pendrives (USB 1, USB 2...) — both RegisCar/DVR/* AND ivicar/video!
+        List<File> usbVolumes = DvrConfig.findMountedUsbVolumes();
+        for (int i = 0; i < usbVolumes.size(); i++) {
+            File usb = usbVolumes.get(i);
+            String uTag = "USB " + (i + 1);
+            for (String mode : DvrConfig.ALL_MODES) {
+                scanDir(new File(usb, "RegisCar/DVR/" + mode), seenPaths, keepPaths, res, false, uTag, mode);
             }
-        }
-
-        for (File vr : videoRoots) {
-            String tag = vr.getAbsolutePath().contains("udisk") || vr.getAbsolutePath().contains("media_rw") ? "USB" : "Interno";
-            scanDir(vr, seenPaths, res, false, tag);
-        }
-        for (File pr : photoRoots) {
-            String tag = pr.getAbsolutePath().contains("udisk") || pr.getAbsolutePath().contains("media_rw") ? "USB" : "Interno";
-            scanDir(pr, seenPaths, res, false, tag);
+            scanDir(new File(usb, "ivicar/video"), seenPaths, keepPaths, res, false, uTag, "ivicar");
+            scanDir(new File(usb, "ivicar/picture"), seenPaths, keepPaths, res, false, uTag, "fotos");
         }
 
         Comparator<MediaEntry> newestFirst = new Comparator<MediaEntry>() {
@@ -137,13 +129,14 @@ public class DvrScanner {
         return res;
     }
 
-    private static void scanDir(File dir, Set<String> seen, ScanResult out, boolean isProtected, String sourceTag) {
+    private static void scanDir(File dir, Set<String> seen, Set<String> keepPaths, ScanResult out,
+                                boolean forceProtected, String sourceTag, String folderTag) {
         if (dir == null || !dir.exists() || !dir.isDirectory()) return;
         File[] files = dir.listFiles();
         if (files == null) return;
         for (File f : files) {
             if (f.isDirectory()) {
-                scanDir(f, seen, out, isProtected, sourceTag);
+                scanDir(f, seen, keepPaths, out, forceProtected, sourceTag, folderTag);
                 continue;
             }
             if (f.length() < 1024) continue;
@@ -157,9 +150,13 @@ public class DvrScanner {
             boolean isPic = low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png");
             if (!isVid && !isPic) continue;
 
+            boolean kept = forceProtected
+                    || keepPaths.contains(f.getAbsolutePath())
+                    || new File(f.getAbsolutePath() + ".keep").exists();
+
             String dateLabel = extractDateLabel(f);
             String timeLabel = extractTimeLabel(f);
-            MediaEntry entry = new MediaEntry(f, dateLabel, timeLabel, isVid, isProtected, sourceTag);
+            MediaEntry entry = new MediaEntry(f, dateLabel, timeLabel, isVid, kept, sourceTag, folderTag);
             if (isVid) out.videos.add(entry);
             else out.photos.add(entry);
         }
@@ -174,8 +171,10 @@ public class DvrScanner {
             }
         }
         String fn = f.getName();
-        if (fn.length() >= 10 && fn.substring(0, 8).matches("\\d{8}")) {
-            return fn.substring(0, 4) + "-" + fn.substring(4, 6) + "-" + fn.substring(6, 8);
+        // Match yyyyMMdd anywhere in name (e.g. dvr-full_20261230_142210.mp4)
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d{4})(\\d{2})(\\d{2})").matcher(fn);
+        if (m.find()) {
+            return m.group(1) + "-" + m.group(2) + "-" + m.group(3);
         }
         return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(f.lastModified()));
     }
@@ -187,8 +186,9 @@ public class DvrScanner {
         if (base.matches("\\d{2}-\\d{2}-\\d{2}")) {
             return base.replace('-', ':');
         }
-        if (base.length() >= 15 && base.substring(0, 15).matches("\\d{8}_\\d{6}")) {
-            return base.substring(9, 11) + ":" + base.substring(11, 13) + ":" + base.substring(13, 15);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d{8}_(\\d{2})(\\d{2})(\\d{2})").matcher(base);
+        if (m.find()) {
+            return m.group(1) + ":" + m.group(2) + ":" + m.group(3);
         }
         return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date(f.lastModified()));
     }
