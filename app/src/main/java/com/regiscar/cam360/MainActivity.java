@@ -893,15 +893,16 @@ public class MainActivity extends Activity {
 
         root.addView(stage);
 
-        // DRIVE-SAFE 2.0 Bottom Camera Bar: 5 GIANT ergonomic buttons (68dp tall, 10dp dead-zone gaps)
-        // Replaces cramped 14-button strip so drivers never miss a tap while reversing or maneuvering!
+        // DRIVE-SAFE 2.1 Bottom Camera Bar: 6 primary views (Frente, Trás, Esq., Dir., Rodas/Meio-Fio, Giro 360°) + ⚙ Opções
+        // Horizontal: 1 spacious 68dp row; Vertical Tesla: 2 balanced 56dp rows so zero text clips!
+        boolean isPortDock = ScreenOrientationHelper.isPortrait(this);
         dock360Bar = new LinearLayout(this);
-        dock360Bar.setOrientation(LinearLayout.HORIZONTAL);
+        dock360Bar.setOrientation(isPortDock ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         dock360Bar.setGravity(Gravity.CENTER_VERTICAL);
         dock360Bar.setPadding(dp(8), dp(7), dp(8), dp(7));
         dock360Bar.setBackground(makeRounded(CARD, STROKE, 14, 1));
         LinearLayout.LayoutParams dkLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(68));
+                ViewGroup.LayoutParams.MATCH_PARENT, isPortDock ? ViewGroup.LayoutParams.WRAP_CONTENT : dp(68));
         dkLp.topMargin = dp(8);
         dock360Bar.setLayoutParams(dkLp);
         root.addView(dock360Bar);
@@ -945,23 +946,46 @@ public class MainActivity extends Activity {
         if (dock360Bar == null) return;
         dock360Bar.removeAllViews();
 
-        // DRIVE-SAFE 2.0: Only 5 GIANT primary buttons (68dp height, 10dp dead-zone gaps)
-        // Front | Rear | Left | Right | ⚙ Opções 360 (opens 3x3 Giant Studio & Car Modal)
+        // DRIVE-SAFE 2.1: 6 primary views distributed evenly (Frente, Trás, Esq., Dir., Rodas/Meio-Fio, Giro 360°) + ⚙ Opções
         final Object[][] angleBtns = new Object[][]{
                 {"⬆ Frente", Car3DGlView.VIEW_FRONT},
                 {"⬇ Trás", Car3DGlView.VIEW_REAR},
                 {"⬅ Esq.", Car3DGlView.VIEW_LEFT},
-                {"➡ Dir.", Car3DGlView.VIEW_RIGHT}
+                {"➡ Dir.", Car3DGlView.VIEW_RIGHT},
+                {"◎ Rodas", Car3DGlView.VIEW_DUAL_CURB},
+                {"🔄 Giro 360°", Car3DGlView.VIEW_ORBIT_AUTO}
         };
 
         boolean isPort = ScreenOrientationHelper.isPortrait(this);
+        dock360Bar.setOrientation(isPort ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+
+        LinearLayout row1 = isPort ? new LinearLayout(this) : dock360Bar;
+        LinearLayout row2 = isPort ? new LinearLayout(this) : dock360Bar;
+        if (isPort) {
+            row1.setOrientation(LinearLayout.HORIZONTAL);
+            row1.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            r2lp.topMargin = dp(8);
+            row2.setLayoutParams(r2lp);
+            dock360Bar.addView(row1);
+            dock360Bar.addView(row2);
+        }
+
         for (int i = 0; i < angleBtns.length; i++) {
-            final String label = (String) angleBtns[i][0];
+            String rawLabel = (String) angleBtns[i][0];
+            if (isPort && i == 4) rawLabel = "◎ Rodas / Meio-Fio";
+            final String label = rawLabel;
             final int mode = (Integer) angleBtns[i][1];
             boolean sel = (active360ViewMode == mode);
             Button b = makeBtn(label, sel ? ACCENT : BTN, sel ? BG : TXT1);
-            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 14 : 16);
-            b.setLayoutParams(lpWeight(1f, i == 0 ? 0 : 10));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 13 : 14);
+            b.setPadding(dp(4), 0, dp(4), 0);
+            b.setSingleLine(true);
+
+            LinearLayout targetRow = (isPort && i >= 4) ? row2 : row1;
+            int marginStart = isPort ? ((i == 0 || i == 4) ? 0 : 8) : (i == 0 ? 0 : 8);
+            b.setLayoutParams(lpWeight(1f, marginStart));
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     active360ViewMode = mode;
@@ -970,15 +994,17 @@ public class MainActivity extends Activity {
                     update360HudLabel();
                 }
             });
-            dock360Bar.addView(b);
+            targetRow.addView(b);
         }
 
-        // 5th Giant Button: ⚙ Opções 360 (Studio 3D/Realista/Chassi/Portas/Alerta/Stitch/Carro)
-        Button bMore = makeBtn(calibDrawerOpen ? "⚙ Stitch ON" : "⚙ Opções",
+        // 7th Button: ⚙ Opções (Studio 3D/Realista/Chassi/Portas/Alerta/Stitch/Carro)
+        Button bMore = makeBtn(calibDrawerOpen ? "⚙ Stitch" : "⚙ Opções",
                 calibDrawerOpen ? GREEN : Color.parseColor("#132A3E"),
                 calibDrawerOpen ? BG : ACCENT);
-        bMore.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 14 : 16);
-        bMore.setLayoutParams(lpWeight(1.1f, 10));
+        bMore.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPort ? 13 : 14);
+        bMore.setPadding(dp(4), 0, dp(4), 0);
+        bMore.setSingleLine(true);
+        bMore.setLayoutParams(lpWeight(1f, 8));
         bMore.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (calibDrawerOpen) {
@@ -988,7 +1014,7 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        dock360Bar.addView(bMore);
+        row2.addView(bMore);
     }
 
     /**
