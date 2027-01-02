@@ -647,7 +647,12 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
 
         TextView brand = new TextView(this);
-        brand.setText("REGISCAR 360");
+        String camVer = "";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.trim().isEmpty()) camVer = " " + vn.trim();
+        } catch (Exception ignored) {}
+        brand.setText("REGISCAR 360" + camVer);
         brand.setTextColor(ACCENT);
         brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         brand.setTypeface(null, Typeface.BOLD);
